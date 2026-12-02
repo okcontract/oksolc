@@ -10,6 +10,31 @@ const standard_json = solidity.standard_json;
 const Profiler = solidity.libsolutil.profiler.Profiler;
 const ObjectOptimizer = solidity.libyul.object_optimizer.ObjectOptimizer;
 
+/// CBOR metadata trailer solc emits for a prerelease: one-entry map, text key
+/// `solc`, and the full version as text, followed by the payload length.
+fn prereleaseMetadataTrailer(allocator: std.mem.Allocator, version: []const u8) std.mem.Allocator.Error![]u8 {
+    std.debug.assert(version.len >= 24 and version.len <= 255);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    try payload.append(allocator, 0xa1);
+    try payload.append(allocator, 0x64);
+    try payload.appendSlice(allocator, "solc");
+    try payload.append(allocator, 0x78);
+    try payload.append(allocator, @intCast(version.len));
+    try payload.appendSlice(allocator, version);
+    const encoded = try allocator.alloc(u8, payload.items.len + 2);
+    defer allocator.free(encoded);
+    @memcpy(encoded[0..payload.items.len], payload.items);
+    std.mem.writeInt(u16, encoded[payload.items.len..][0..2], @intCast(payload.items.len), .big);
+    const hex = try allocator.alloc(u8, encoded.len * 2);
+    const digits = "0123456789abcdef";
+    for (encoded, 0..) |byte, index| {
+        hex[index * 2] = digits[byte >> 4];
+        hex[index * 2 + 1] = digits[byte & 0xf];
+    }
+    return hex;
+}
+
 test "compiler sessions isolate Solidity version targets" {
     const allocator = std.testing.allocator;
     const input =
@@ -27,8 +52,10 @@ test "compiler sessions isolate Solidity version targets" {
         defer metadata.deinit();
         try std.testing.expectEqualStrings(target.metadataVersion(), metadata.value.object.get("compiler").?.object.get("version").?.string);
         const bytecode = contract.get("evm").?.object.get("deployedBytecode").?.object.get("object").?.string;
-        const version_hex = std.fmt.bytesToHex(target.compactBytes(), .lower);
-        const trailer = try allocator.print("a164736f6c6343{s}000a", .{version_hex});
+        const trailer = if (target.isPrerelease())
+            try prereleaseMetadataTrailer(allocator, target.metadataVersion())
+        else
+            try allocator.print("a164736f6c6343{s}000a", .{std.fmt.bytesToHex(target.compactBytes(), .lower)});
         defer allocator.free(trailer);
         try std.testing.expect(std.mem.endsWith(u8, bytecode, trailer));
     }

@@ -9,6 +9,8 @@
 - On that target, reject `virtual` and `override` modifiers and modifiers
   without a body, matching solc `0.9.0-pre.1`. Solidity `0.8.36` through
   `0.8.39` still warn that virtual modifiers are scheduled for removal.
+- Encode a prerelease compiler version as CBOR text in bytecode metadata.
+  Stable releases keep the 3-byte version.
 
 ## 0.2.5 - 2026-11-21
 
