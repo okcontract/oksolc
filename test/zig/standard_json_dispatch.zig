@@ -847,6 +847,60 @@ test "super lookup ignores unimplemented base declarations" {
     try std.testing.expectEqualStrings("9582", diagnostics[1].object.get("errorCode").?.string);
 }
 
+test "ternaries without a mobile type report diagnostics instead of failing" {
+    const allocator = std.testing.allocator;
+    var dispatcher: libsolc.Dispatcher = .{};
+    var output = try dispatcher.compiler().compile(allocator, .{
+        .solc_version = .v0_8_39,
+        .input = @embedFile("standard-json/solidity-ternary-invalid-mobile-types.json"),
+    });
+    defer output.deinit();
+    try standard_json.compareExact(
+        @embedFile("standard-json/expected/solidity-ternary-invalid-mobile-types.json"),
+        output.bytes,
+    );
+
+    const prefix = "// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.36; ";
+    const sources = [_][]const u8{
+        "contract C { function f(bool c) public pure returns (int) { return (c ? int : int)(0); } }",
+        "contract D { function f() external {} function g() external {} } contract C { function f(bool c) public pure { (c ? D.f : D.g); } }",
+        "library L {} contract C { function f(bool c) public pure { (c ? L : L); } }",
+        "contract C { struct S { uint a; } function f(bool c) public pure { (c ? S : S); } }",
+        "contract C { event E(); function f(bool c) public pure { (c ? E : E); } }",
+        "contract C { error E(); function f(bool c) public pure { revert (c ? E : E)(); } }",
+        "contract C { function f(bool c) public pure returns (uint) { return (c ? type(uint8) : type(uint8)).max; } }",
+    };
+    for (sources) |source| {
+        const content = try std.mem.concat(allocator, u8, &.{ prefix, source });
+        defer allocator.free(content);
+        const input = try std.json.Stringify.valueAlloc(allocator, .{
+            .language = "Solidity",
+            .sources = .{ .@"C.sol" = .{ .content = content } },
+            .settings = .{
+                .viaIR = true,
+                .outputSelection = .{ .@"*" = .{ .@"*" = &.{"evm.bytecode.object"} } },
+            },
+        }, .{});
+        defer allocator.free(input);
+        for (std.enums.values(solidity.SolcVersion)) |target| {
+            var response = try dispatcher.compiler().compile(allocator, .{ .input = input, .solc_version = target });
+            defer response.deinit();
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response.bytes, .{});
+            defer parsed.deinit();
+            try std.testing.expect(!parsed.value.object.contains("contracts"));
+            var codes: std.ArrayList([]const u8) = .empty;
+            defer codes.deinit(allocator);
+            for (parsed.value.object.get("errors").?.array.items) |diagnostic| {
+                if (std.mem.eql(u8, diagnostic.object.get("severity").?.string, "error"))
+                    try codes.append(allocator, diagnostic.object.get("errorCode").?.string);
+            }
+            try std.testing.expectEqual(@as(usize, 2), codes.items.len);
+            try std.testing.expectEqualStrings("9717", codes.items[0]);
+            try std.testing.expectEqualStrings("3703", codes.items[1]);
+        }
+    }
+}
+
 test "literal conversion diagnostics retain reasons" {
     const allocator = std.testing.allocator;
     const source =
