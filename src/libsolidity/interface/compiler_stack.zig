@@ -171,7 +171,11 @@ pub fn createCBORMetadataAlloc(
         .none => {},
     }
     if (options.experimental) try encoder.pushBool("experimental", true);
-    try encoder.pushBytes("solc", &options.solc_version.compactBytes());
+    // solc writes a prerelease identity as CBOR text. Stable releases stay a 3-byte string.
+    if (options.solc_version.isPrerelease())
+        try encoder.pushString("solc", options.solc_version.metadataVersion())
+    else
+        try encoder.pushBytes("solc", &options.solc_version.compactBytes());
     return encoder.serialise();
 }
 
@@ -467,6 +471,12 @@ const MetadataCBOREncoder = struct {
         try self.pushByteString(value);
     }
 
+    fn pushString(self: *MetadataCBOREncoder, key: []const u8, value: []const u8) !void {
+        self.entry_count = try std.math.add(u8, self.entry_count, 1);
+        try self.pushTextString(key);
+        try self.pushTextString(value);
+    }
+
     fn pushBool(self: *MetadataCBOREncoder, key: []const u8, value: bool) !void {
         self.entry_count = try std.math.add(u8, self.entry_count, 1);
         try self.pushTextString(key);
@@ -538,6 +548,30 @@ test "CBOR metadata encodes the compatibility version" {
     try std.testing.expect(std.mem.startsWith(u8, hex, "a2646970667358221220"));
     try std.testing.expect(std.mem.endsWith(u8, hex, "64736f6c63430008270033"));
     try std.testing.expectEqual(@as(usize, 106), hex.len);
+}
+
+test "prerelease CBOR metadata encodes the compiler version as text" {
+    const version = Version.SolcVersion.v0_9_0_pre_1;
+    const encoded = try createCBORMetadataAlloc(
+        std.testing.allocator,
+        "{}",
+        .{ .solc_version = version, .bytecode_hash = .none },
+    );
+    defer std.testing.allocator.free(encoded);
+    const hex = try CommonData.toHexAlloc(
+        std.testing.allocator,
+        encoded,
+        .dont_add,
+        .lower,
+    );
+    defer std.testing.allocator.free(hex);
+    // One-entry map, text key "solc", and the 27-byte prerelease identity.
+    // The payload is 35 bytes, followed by its big-endian length.
+    try std.testing.expectEqual(@as(usize, 37), encoded.len);
+    try std.testing.expect(std.mem.startsWith(u8, hex, "a164736f6c63781b"));
+    try std.testing.expect(std.mem.indexOf(u8, hex, "302e392e302d7072652e312b636f6d6d69742e3931633939323133") != null);
+    try std.testing.expect(std.mem.endsWith(u8, hex, "0023"));
+    try std.testing.expect(std.mem.indexOf(u8, hex, "000900") == null);
 }
 
 test "disabled CBOR metadata is empty" {

@@ -37,7 +37,7 @@ const project_config_filename = "oksolc.toml";
 const repository_marker = ".git";
 
 const main_params = clap.parseParamsComptime(
-    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
     \\-h, --help                       Display this help and exit.
     \\--version                        Display a solc-compatible version and exit.
     \\--standard-json                  Read Standard JSON from stdin (Foundry compatibility).
@@ -57,7 +57,7 @@ const main_parsers = .{
 };
 
 const compile_params = clap.parseParamsComptime(
-    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
     \\-h, --help                      Display help for the compile command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
     \\--parallel                      Compile independent contract backends in parallel.
@@ -79,7 +79,7 @@ const compile_parsers = .{
 };
 
 const standard_json_params = clap.parseParamsComptime(
-    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
     \\-h, --help                      Display help for the standard-json command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
     \\--parallel                      Compile independent contract backends in parallel.
@@ -105,7 +105,7 @@ const standard_json_parsers = .{
 };
 
 const browse_params = clap.parseParamsComptime(
-    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
     \\-h, --help                      Display browser help.
     \\--request <FILE>                Compile a Standard JSON request (or - for stdin).
     \\--import-output <FILE>          Browse existing output with --request, without recompiling.
@@ -133,7 +133,7 @@ const browse_parsers = .{
 };
 
 const serve_params = clap.parseParamsComptime(
-    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
     \\-h, --help                      Display help for the serve command.
     \\--browse                        Serve the live compiler browser on localhost.
     \\--database <FILE>              Browser database (default: <project-root>/.oksolc/browser.sqlite).
@@ -162,7 +162,7 @@ const serve_parsers = .{
 };
 
 const watch_params = clap.parseParamsComptime(
-    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+    \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
     \\-h, --help                      Display help for the watch command.
     \\-o, --output <FILE>             Replace FILE with the latest Standard JSON output.
     \\--parallel                      Compile independent contract backends in parallel.
@@ -334,7 +334,7 @@ pub fn main(init: std.process.Init) !void {
 fn selectSolcVersion(io: std.Io, value: ?[]const u8, fallback: SolcVersion) !SolcVersion {
     const text = value orelse return fallback;
     if (SolcVersion.parse(text)) |version| return version;
-    try std.Io.File.stderr().writeStreamingAll(io, "--solc-version must be 0.8.36, 0.8.37, 0.8.38, or 0.8.39\n");
+    try std.Io.File.stderr().writeStreamingAll(io, "--solc-version must be 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1\n");
     return error.InvalidSolcVersion;
 }
 
@@ -1484,7 +1484,7 @@ fn versionCommand(
     global_solc_version: SolcVersion,
 ) !void {
     const params = comptime clap.parseParamsComptime(
-        \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
+        \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, 0.8.39, or 0.9.0-pre.1.
         \\-h, --help  Display version-command help.
         \\--json      Display product, Solidity compatibility, and build identities as JSON.
         \\
