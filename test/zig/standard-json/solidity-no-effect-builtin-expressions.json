@@ -1,0 +1,15 @@
+{
+  "language": "Solidity",
+  "sources": {
+    "C.sol": {
+      "content": "// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.39;\ncontract C { function f() external pure returns (uint) { uint; bool; address; bytes32; string; bytes; type(uint8); abi.encode; abi.encodePacked; abi.encodeWithSelector; abi.encodeWithSignature; abi.encodeCall; abi.decode; return 7; } }"
+    }
+  },
+  "settings": {
+    "optimizer": {"enabled": true, "runs": 200},
+    "viaIR": true,
+    "outputSelection": {
+      "*": {"*": ["evm.bytecode.object", "evm.deployedBytecode.object"]}
+    }
+  }
+}
