@@ -2814,7 +2814,8 @@ pub const TypeChecker = struct {
             )
         else
             common = false_type;
-        if (true_type == null and false_type == null) return error.InvalidAst;
+        // solc stops analysis here; neither branch has a type to continue with.
+        if (true_type == null and false_type == null) return error.FatalDiagnostic;
         if (true_type != null and false_type != null) {
             common = try TypeBehavior.commonTypeWithProvider(
                 self.type_provider,
