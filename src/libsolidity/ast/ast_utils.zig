@@ -78,7 +78,8 @@ pub fn rootConstVariableDeclaration(
         try isConstantVariableRecursive(allocator, variable)) return error.InvalidAst;
     var root = variable;
     while (true) {
-        const initializer = root.payload.variable_declaration.value orelse return error.InvalidAst;
+        // Callers report a constant without a value; solc returns it here too.
+        const initializer = root.payload.variable_declaration.value orelse return root;
         if (initializer.nodeKind() != .identifier) return root;
         const referenced = ASTImplementation.referencedDeclaration(initializer) orelse return null;
         if (!isConstantVariable(referenced)) return null;

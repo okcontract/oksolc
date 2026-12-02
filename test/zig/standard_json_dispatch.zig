@@ -915,6 +915,57 @@ test "literal conversion diagnostics retain reasons" {
     ) != null);
 }
 
+test "inline assembly reports uninitialized constants instead of failing" {
+    const allocator = std.testing.allocator;
+    var dispatcher: libsolc.Dispatcher = .{};
+    var output = try dispatcher.compiler().compile(allocator, .{
+        .solc_version = .v0_8_39,
+        .input = @embedFile("standard-json/solidity-uninitialized-constant-assembly.json"),
+    });
+    defer output.deinit();
+    try standard_json.compareExact(
+        @embedFile("standard-json/expected/solidity-uninitialized-constant-assembly.json"),
+        output.bytes,
+    );
+
+    const prefix = "// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.36; ";
+    const sources = [_][]const u8{
+        "contract C { uint constant y; uint constant x = y; function f() public pure { assembly { let c := x } } }",
+        "contract C { uint constant y; uint constant z = y; uint constant x = z; function f() public pure { assembly { let c := x } } }",
+        "contract C { uint constant x; function f() public pure { assembly { x := 1 } } }",
+        "contract C { bytes32 constant x; function f() public pure { assembly { let c := x } } }",
+    };
+    for (sources) |source| {
+        const content = try std.mem.concat(allocator, u8, &.{ prefix, source });
+        defer allocator.free(content);
+        const input = try std.json.Stringify.valueAlloc(allocator, .{
+            .language = "Solidity",
+            .sources = .{ .@"C.sol" = .{ .content = content } },
+            .settings = .{
+                .viaIR = true,
+                .outputSelection = .{ .@"*" = .{ .@"*" = &.{"evm.bytecode.object"} } },
+            },
+        }, .{});
+        defer allocator.free(input);
+        for (std.enums.values(solidity.SolcVersion)) |target| {
+            var response = try dispatcher.compiler().compile(allocator, .{ .input = input, .solc_version = target });
+            defer response.deinit();
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response.bytes, .{});
+            defer parsed.deinit();
+            try std.testing.expect(!parsed.value.object.contains("contracts"));
+            var codes: std.ArrayList([]const u8) = .empty;
+            defer codes.deinit(allocator);
+            for (parsed.value.object.get("errors").?.array.items) |diagnostic| {
+                if (std.mem.eql(u8, diagnostic.object.get("severity").?.string, "error"))
+                    try codes.append(allocator, diagnostic.object.get("errorCode").?.string);
+            }
+            try std.testing.expectEqual(@as(usize, 2), codes.items.len);
+            try std.testing.expectEqualStrings("4266", codes.items[0]);
+            try std.testing.expectEqualStrings("3224", codes.items[1]);
+        }
+    }
+}
+
 test "fixed-point conversion diagnostics retain reasons" {
     const allocator = std.testing.allocator;
     const source =
