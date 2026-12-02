@@ -900,6 +900,8 @@ pub const IRGeneratorForStatements = struct {
             .member_access => self.emitMemberAccess(node, depth + 1),
             .index_access => self.emitIndexAccess(node, depth + 1),
             .index_range_access => self.emitIndexRangeAccess(node, depth + 1),
+            // Type names occupy no stack slots; solc emits no code for them.
+            .elementary_type_name_expression => self.variableFromExpression(node),
             else => error.UnsupportedExpression,
         };
     }
@@ -1375,6 +1377,22 @@ pub const IRGeneratorForStatements = struct {
             try self.defineExpression(&offset, try self.buildExpression("0", .{}));
             try self.defineExpression(&length, try self.buildExpression("calldatasize()", .{}));
             return result;
+        }
+        // solc lowers ABI builtins at their call sites, so a bare reference is a no-op.
+        if (magic.kind == .ABI) {
+            const abi_functions = [_][]const u8{
+                "encode",
+                "encodePacked",
+                "encodeWithSelector",
+                "encodeCall",
+                "encodeWithSignature",
+                "decode",
+            };
+            for (abi_functions) |name| {
+                if (std.mem.eql(u8, access.member_name, name))
+                    return self.variableFromExpression(node);
+            }
+            return error.UnsupportedExpression;
         }
         const opcode = if (std.mem.eql(u8, access.member_name, "coinbase"))
             "coinbase"

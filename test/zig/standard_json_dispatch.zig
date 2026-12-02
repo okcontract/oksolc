@@ -1453,6 +1453,19 @@ test "local type expressions preserve solc evaluation order and bytecode" {
     );
 }
 
+test "statements of bare type names and ABI builtins match solc 0.8.39 bytecode" {
+    var dispatcher: libsolc.Dispatcher = .{};
+    var output = try dispatcher.compiler().compile(std.testing.allocator, .{
+        .solc_version = .v0_8_39,
+        .input = @embedFile("standard-json/solidity-no-effect-builtin-expressions.json"),
+    });
+    defer output.deinit();
+    try standard_json.compareExact(
+        @embedFile("standard-json/expected/solidity-no-effect-builtin-expressions.json"),
+        output.bytes,
+    );
+}
+
 test "using-for reference receivers preserve calldata memory and storage locations" {
     inline for (.{
         "solidity-using-for-reference-locations",
