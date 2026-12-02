@@ -70,6 +70,91 @@ test "ABIEncoderV2 warning starts at Solidity 0.8.37" {
     }
 }
 
+test "Solidity 0.9 pre-release removes virtual modifiers" {
+    const allocator = std.testing.allocator;
+    const prefix = "// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.36; ";
+    const cases = [_]struct {
+        source: []const u8,
+        pre_release_code: []const u8,
+        pre_release_message: []const u8,
+        release_code: []const u8,
+        release_severity: []const u8,
+    }{
+        .{
+            .source = prefix ++ "contract C { modifier m() virtual { _; } function f() public m {} }",
+            .pre_release_code = "2785",
+            .pre_release_message = "Virtual modifiers have been removed.",
+            .release_code = "8429",
+            .release_severity = "warning",
+        },
+        .{
+            .source = prefix ++ "contract C { modifier m() override { _; } function f() public m {} }",
+            .pre_release_code = "2785",
+            .pre_release_message = "Virtual modifiers have been removed.",
+            .release_code = "7792",
+            .release_severity = "error",
+        },
+        .{
+            .source = prefix ++ "abstract contract C { modifier m(); }",
+            .pre_release_code = "8063",
+            .pre_release_message = "Modifiers without implementation are not allowed.",
+            .release_code = "8063",
+            .release_severity = "error",
+        },
+    };
+    var dispatcher: libsolc.Dispatcher = .{};
+    for (cases) |case| {
+        const input = try std.json.Stringify.valueAlloc(allocator, .{
+            .language = "Solidity",
+            .sources = .{ .@"C.sol" = .{ .content = case.source } },
+            .settings = .{ .outputSelection = .{ .@"*" = .{ .@"*" = &.{"abi"} } } },
+        }, .{});
+        defer allocator.free(input);
+        for ([_]solidity.SolcVersion{ .v0_8_39, .v0_9_0_pre_1 }) |target| {
+            var output = try dispatcher.compiler().compile(allocator, .{ .input = input, .solc_version = target });
+            defer output.deinit();
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output.bytes, .{});
+            defer parsed.deinit();
+            const pre_release = target == .v0_9_0_pre_1;
+            const release_compiles = std.mem.eql(u8, case.release_severity, "warning");
+            try std.testing.expectEqual(!pre_release and release_compiles, parsed.value.object.contains("contracts"));
+            const diagnostics = parsed.value.object.get("errors").?.array.items;
+            try std.testing.expect(diagnostics.len > 0);
+            const diagnostic = diagnostics[0].object;
+            const expected_code = if (pre_release) case.pre_release_code else case.release_code;
+            const expected_severity = if (pre_release) "error" else case.release_severity;
+            try std.testing.expectEqualStrings(expected_code, diagnostic.get("errorCode").?.string);
+            try std.testing.expectEqualStrings(expected_severity, diagnostic.get("severity").?.string);
+            if (pre_release) {
+                try std.testing.expectEqualStrings("ParserError", diagnostic.get("type").?.string);
+                try std.testing.expect(std.mem.find(u8, diagnostic.get("message").?.string, case.pre_release_message) != null);
+            } else if (std.mem.eql(u8, case.release_code, "8063")) {
+                try std.testing.expectEqualStrings("TypeError", diagnostic.get("type").?.string);
+                try std.testing.expect(std.mem.find(u8, diagnostic.get("message").?.string, "must be marked virtual") != null);
+            }
+        }
+    }
+
+    const ordinary = prefix ++ "contract C { modifier m() { _; } function f() public m {} }";
+    const ordinary_input = try std.json.Stringify.valueAlloc(allocator, .{
+        .language = "Solidity",
+        .sources = .{ .@"C.sol" = .{ .content = ordinary } },
+        .settings = .{ .viaIR = true, .outputSelection = .{ .@"*" = .{ .@"*" = &.{"abi"} } } },
+    }, .{});
+    defer allocator.free(ordinary_input);
+    var compiled = try dispatcher.compiler().compile(allocator, .{ .input = ordinary_input, .solc_version = .v0_9_0_pre_1 });
+    defer compiled.deinit();
+    try std.testing.expect(std.mem.find(u8, compiled.bytes, "\"abi\":") != null);
+    try std.testing.expect(std.mem.find(u8, compiled.bytes, "2785") == null);
+
+    const release_pragma =
+        \\{"language":"Solidity","sources":{"C.sol":{"content":"// SPDX-License-Identifier: UNLICENSED\npragma solidity ^0.9.0; contract C {}"}},"settings":{"outputSelection":{"*":{"*":["abi"]}}}}
+    ;
+    var rejected = try dispatcher.compiler().compile(allocator, .{ .input = release_pragma, .solc_version = .v0_9_0_pre_1 });
+    defer rejected.deinit();
+    try std.testing.expect(std.mem.find(u8, rejected.bytes, "\"errorCode\":\"5333\"") != null);
+}
+
 test "experimental Solidity pragma is removed from Solidity 0.8.37" {
     const allocator = std.testing.allocator;
     const prefix = "// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.36; ";

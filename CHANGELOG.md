@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Compatibility
+
+- Select Solidity `0.9.0-pre.1` with `--solc-version` or the `solc_version`
+  field on Zig Standard JSON requests. The default remains `0.8.39`.
+- On that target, reject `virtual` and `override` modifiers and modifiers
+  without a body, matching solc `0.9.0-pre.1`. Solidity `0.8.36` through
+  `0.8.39` still warn that virtual modifiers are scheduled for removal.
+
 ## 0.2.5 - 2026-11-21
 
 The default Solidity compatibility target is `0.8.39`.

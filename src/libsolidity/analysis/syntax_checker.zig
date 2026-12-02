@@ -138,12 +138,12 @@ const SyntaxChecker = struct {
     fn endSourceUnit(self: *SyntaxChecker, node: *AST.Node) CheckError!void {
         if (self.source_unit != node) return error.InvalidAst;
         const annotation = try sourceUnitAnnotation(self.tree, node);
-        if (!self.version_pragma_found) {
-            const message = switch (self.options.solc_version) {
-                inline else => |version| comptime "Source file does not specify required compiler version! Consider adding \"pragma solidity ^" ++ version.number() ++ ";\"",
-            };
-            try self.reporter.warning(errorId(3420), .{ .source_name = node.location.source_name }, message);
-        }
+        if (!self.version_pragma_found)
+            try self.reporter.warning(
+                errorId(3420),
+                .{ .source_name = node.location.source_name },
+                missingVersionPragmaMessage(self.options.solc_version),
+            );
         if (!annotation.use_abi_coder_v2.isSet())
             try annotation.use_abi_coder_v2.assign(true);
         self.source_unit = null;
@@ -685,6 +685,13 @@ fn containsFeature(
 
 fn errorId(value: u64) Diagnostics.ErrorId {
     return .{ .value = value };
+}
+
+fn missingVersionPragmaMessage(version: SolcVersion) []const u8 {
+    return switch (version) {
+        .v0_9_0_pre_1 => "Source file does not specify required compiler version!",
+        inline else => |target| comptime "Source file does not specify required compiler version! Consider adding \"pragma solidity ^" ++ target.number() ++ ";\"",
+    };
 }
 
 test "syntax checker emits ordinary control-flow and declaration diagnostics in order" {

@@ -1473,26 +1473,42 @@ pub const Parser = struct {
             try self.createEmptyParameterList();
         var overrides: ?*AST.Node = null;
         var is_virtual = false;
-        while (true) {
-            if (self.currentToken() == .Override) {
-                if (overrides != null) try self.parserError(9102, "Override already specified.");
-                overrides = try self.parseOverrideSpecifier();
-            } else if (self.currentToken() == .Virtual) {
-                if (is_virtual) try self.parserError(2662, "Virtual already specified.");
-                is_virtual = true;
-                _ = try self.advance();
-            } else break;
-        }
         var body: ?*AST.Node = null;
-        factory.markEndPosition();
-        if (self.currentToken() == .Semicolon) {
-            _ = try self.advance();
-        } else {
+        if (self.solc_version.atLeast(.v0_9_0_pre_1)) {
+            // solc 0.9.0-pre.1 rejects these before the modifier body is parsed.
+            if (self.currentToken() == .Virtual or self.currentToken() == .Override)
+                try self.fatal(
+                    2785,
+                    "Modifiers cannot be marked 'virtual' or 'override'. Virtual modifiers have been removed.",
+                );
+            if (self.currentToken() == .Semicolon)
+                try self.fatal(8063, "Modifiers without implementation are not allowed.");
             const previous = self.inside_modifier;
             self.inside_modifier = true;
             defer self.inside_modifier = previous;
             body = try self.parseBlock(false, null);
             factory.setEndPositionFromNode(body.?);
+        } else {
+            while (true) {
+                if (self.currentToken() == .Override) {
+                    if (overrides != null) try self.parserError(9102, "Override already specified.");
+                    overrides = try self.parseOverrideSpecifier();
+                } else if (self.currentToken() == .Virtual) {
+                    if (is_virtual) try self.parserError(2662, "Virtual already specified.");
+                    is_virtual = true;
+                    _ = try self.advance();
+                } else break;
+            }
+            factory.markEndPosition();
+            if (self.currentToken() == .Semicolon) {
+                _ = try self.advance();
+            } else {
+                const previous = self.inside_modifier;
+                self.inside_modifier = true;
+                defer self.inside_modifier = previous;
+                body = try self.parseBlock(false, null);
+                factory.setEndPositionFromNode(body.?);
+            }
         }
         return factory.create(.{ .modifier_definition = .{
             .callable = .{

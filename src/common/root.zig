@@ -11,4 +11,5 @@ pub const SolcVersion = @import("solc_version.zig").SolcVersion;
 test {
     _ = execution;
     _ = standard_json;
+    _ = @import("solc_version.zig");
 }

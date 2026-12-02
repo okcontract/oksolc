@@ -25,6 +25,10 @@ and controls that we used.
 The optimized via-IR pipeline supports Solidity `0.8.36`, `0.8.37`, `0.8.38`,
 and `0.8.39` compatibility targets for Standard JSON, bytecode, and diagnostics.
 The default is `0.8.39`. Use `--solc-version` to select a different release.
+`--solc-version 0.9.0-pre.1` selects the Solidity 0.9 pre-release. That target
+rejects virtual and override modifiers and modifiers without a body. The other
+0.9 breaking changes are not implemented. A `^0.9.0` pragma does not match the
+pre-release; `>=0.8.36` does.
 
 ```sh
 oksolc standard-json --solc-version 0.8.36 request.json
