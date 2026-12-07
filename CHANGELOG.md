@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Compile independent contract backends in parallel by default. Set
+  `parallel = false` in `oksolc.toml` to compile serially.
+- Enable the persistent compiler cache by default. Use `--no-cache` or
+  `cache = false` to disable it.
+
 ## 0.2.5 - 2026-11-21
 
 The default Solidity compatibility target is `0.8.39`.

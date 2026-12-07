@@ -218,11 +218,11 @@ explicit base path).
 AS of now, source paths must stay within the configured roots and cannot contain
 symlinks.
 
-Independent contract backends can compile in parallel. `--jobs` sets total
-concurrency, including the main thread:
+Independent contract backends compile in parallel by default. `--jobs` sets
+total concurrency, including the main thread:
 
 ```sh
-oksolc compile --parallel --jobs 4 Contract.sol Library.sol
+oksolc compile --jobs 4 Contract.sol Library.sol
 ```
 
 Add `--progress` for terminal progress, or `--profile-optimizer FILE` to save
@@ -245,13 +245,14 @@ optimizer_runs = 200
 Then run `forge build` as usual. Run `forge clean` first if you need to rebuild
 artifacts produced by a previous compiler.
 
-To enable parallel compilation for the project, add an `oksolc.toml` alongside
-`foundry.toml`:
+Parallel compilation is on by default. To change the job count for the
+project, add an `oksolc.toml` alongside `foundry.toml`:
 
 ```toml
-parallel = true
 jobs = 4
 ```
+
+Set `parallel = false` in the same file to compile serially.
 
 ## Install project libraries
 
@@ -329,16 +330,16 @@ exists. Commands accepting `--base-path` use that path as the project root.
 
 User defaults live in `$XDG_CONFIG_HOME/oksolc/config.toml`, normally
 `~/.config/oksolc/config.toml`. Project settings override user defaults, with
-one exception: persistent compiler caching must be enabled in the user
-configuration, outside the repository:
+one exception: a project cannot re-enable persistent compiler caching that the
+user configuration, outside the repository, turned off:
 
 ```toml
-cache = true
+cache = false
 ```
 
 Every compilation uses the incremental compiler. Long-running `serve` and
 `watch` sessions reuse work in memory; persistent caching allows reuse between
-processes. Each project’s cache is stored under
+processes and is on by default. Each project’s cache is stored under
 `$XDG_CACHE_HOME/oksolc/projects-v2`, normally `~/.cache/oksolc/projects-v2`,
 and authenticated with a local key created in the user configuration directory.
 

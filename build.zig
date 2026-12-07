@@ -793,7 +793,8 @@ pub fn build(b: *std.Build) !void {
     const cli_config_no_cache_files = b.addWriteFiles();
     _ = cli_config_no_cache_files.add(
         "oksolc.toml",
-        "# Repository configuration cannot opt into persistent caching.\n" ++
+        "# The persistent cache is on by default and lives in the user cache\n" ++
+            "# directory, never in the repository.\n" ++
             "cache = true\n",
     );
     _ = cli_config_no_cache_files.add(
@@ -847,7 +848,7 @@ pub fn build(b: *std.Build) !void {
         cli_config_no_cache_stats_output,
         .{ .expected_matches = &.{
             "\"operation\":\"stats\"",
-            "\"exists\":false",
+            "\"exists\":true",
             "/projects-v2/",
             "/artifacts.sqlite",
         } },

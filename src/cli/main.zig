@@ -60,8 +60,8 @@ const compile_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the compile command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Compile independent contract backends in parallel (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs (default: at most 2).
     \\--progress                      Display compilation progress on a terminal.
     \\--profile-optimizer <FILE>      Write request-scoped phase/pass timings as JSON.
     \\--no-cache                     Do not read or write the persistent SQLite cache.
@@ -82,8 +82,8 @@ const standard_json_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the standard-json command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Compile independent contract backends in parallel (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs (default: at most 2).
     \\--progress                      Display compilation progress on a terminal.
     \\--profile-optimizer <FILE>      Write request-scoped phase/pass timings as JSON.
     \\--no-cache                     Do not read or write the persistent SQLite cache.
@@ -111,8 +111,8 @@ const browse_params = clap.parseParamsComptime(
     \\--import-output <FILE>          Browse existing output with --request, without recompiling.
     \\--database <FILE>               Snapshot database (default: <project>/.oksolc/browser.sqlite; :memory: for ephemeral).
     \\--port <PORT>                   Localhost port (default: 8080).
-    \\--parallel                      Compile with bounded parallel jobs.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel).
+    \\--parallel                      Compile with bounded parallel jobs (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs.
     \\--profile-optimizer <FILE>      Write compiler profiling data.
     \\--no-cache                     Disable the persistent compiler cache.
     \\--base-path <PATH>              Root for compiler source lookups.
@@ -141,8 +141,8 @@ const serve_params = clap.parseParamsComptime(
     \\--stdio                         Serve framed Standard JSON requests instead of watching sources.
     \\--source-path <PATH>            Project source directory (default: source-path in oksolc.toml, or src).
     \\--poll-ms <MILLISECONDS>        Source polling interval (default: 250).
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Compile independent contract backends in parallel (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs (default: at most 2).
     \\--no-cache                     Do not read or write the persistent SQLite cache.
     \\--allow-paths <PATHS>           Additional allowed roots; not searched (comma-separated).
     \\--base-path <PATH>              Root for Standard JSON source lookups.
@@ -165,8 +165,8 @@ const watch_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the watch command.
     \\-o, --output <FILE>             Replace FILE with the latest Standard JSON output.
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Compile independent contract backends in parallel (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs (default: at most 2).
     \\--poll-ms <MILLISECONDS>        Poll interval (default: 250).
     \\--once                          Compile once and exit (useful for automation).
     \\--no-cache                     Do not read or write the persistent SQLite cache.
@@ -1585,7 +1585,7 @@ fn resolveParallelOptions(
     errdefer init.gpa.free(security_root);
     const config = try loadProjectConfig(init, project_root, security_root);
     defer config.deinit(init.gpa);
-    const enabled = cli_parallel or (config.parallel orelse false);
+    const enabled = cli_parallel or (config.parallel orelse true);
     const jobs = cli_jobs orelse config.jobs;
     if (!enabled and jobs != null) return error.JobsRequireParallel;
     if (jobs) |count| if (count == 0) return error.InvalidJobCount;
@@ -1667,9 +1667,10 @@ fn loadProjectConfig(
     return config;
 }
 
-/// Project-controlled configuration may disable a user-authorized cache, but
-/// cannot opt into persistence on its own. The opt-in trust decision belongs
-/// to the user configuration stored outside the repository.
+/// Persistent caching is on by default. Project-controlled configuration may
+/// disable it, but cannot re-enable a cache that the user configuration turned
+/// off. That decision belongs to the user configuration stored outside the
+/// repository.
 fn restrictProjectCacheOptIn(project: ProjectConfig) ProjectConfig {
     var restricted = project;
     if (restricted.cache == true) restricted.cache = null;
@@ -1763,7 +1764,7 @@ fn parseProjectConfig(
 }
 
 fn persistentCacheEnabled(config: ProjectConfig, cli_no_cache: bool) bool {
-    return !cli_no_cache and (config.cache orelse false);
+    return !cli_no_cache and (config.cache orelse true);
 }
 
 fn tomlBoolean(value: *const toml.Value) ?bool {
@@ -2842,10 +2843,10 @@ fn writeMainHelp(io: std.Io) !void {
         \\usage:
         \\  oksolc --standard-json [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--no-cache]
         \\  oksolc browse [--request FILE | SOURCE...] [--import-output FILE] [--database FILE] [--port 8080]
-        \\  oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
-        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
-        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]
-        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
+        \\  oksolc compile [-o FILE] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
+        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
+        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [-j JOBS] [--no-cache]
+        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [-j JOBS] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
         \\  oksolc cache stats
         \\  oksolc cache prune [--max-bytes SIZE] [--max-entries ENTRIES]
         \\  oksolc install [--base-path PATH] [--jobs JOBS]
@@ -2863,7 +2864,7 @@ fn writeMainHelp(io: std.Io) !void {
 fn writeCompileHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
-        "usage: oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
+        "usage: oksolc compile [-o FILE] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &compile_params, .{});
 }
@@ -2872,7 +2873,7 @@ fn writeStandardJsonHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] " ++
+            "[--allow-paths PATHS] [-j JOBS] [--no-cache] [--progress] " ++
             "[--profile-optimizer FILE] [INPUT]\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &standard_json_params, .{});
@@ -2882,7 +2883,7 @@ fn writeServeHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]\n\n" ++
+            "[--allow-paths PATHS] [-j JOBS] [--no-cache]\n\n" ++
             "Watch source-path in oksolc.toml (default: src), compiling roots and used imports.\n" ++
             "Emit Standard JSON per line; --browse publishes live SQL snapshots at localhost:8080.\n" ++
             "--stdio selects Content-Length framed requests instead.\n\n",
@@ -2895,7 +2896,7 @@ fn writeWatchHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] " ++
+            "[--allow-paths PATHS] [-j JOBS] " ++
             "[--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT\n\n" ++
             "Watch a Standard JSON file. Without -o, each compact response is written to stdout.\n\n",
     );
@@ -3390,8 +3391,9 @@ test "source path config owns merged strings and rejects escaping paths" {
     try std.testing.expectError(error.InvalidProjectConfig, parseProjectConfig(std.testing.allocator, "source-path = false\n"));
 }
 
-test "persistent cache is opt-in and the CLI disable takes precedence" {
-    try std.testing.expect(!persistentCacheEnabled(.{}, false));
+test "persistent cache is on by default and the CLI disable takes precedence" {
+    try std.testing.expect(persistentCacheEnabled(.{}, false));
+    try std.testing.expect(!persistentCacheEnabled(.{}, true));
     try std.testing.expect(!persistentCacheEnabled(.{ .cache = false }, false));
     try std.testing.expect(persistentCacheEnabled(.{ .cache = true }, false));
     try std.testing.expect(!persistentCacheEnabled(.{ .cache = true }, true));
@@ -3635,7 +3637,7 @@ test "artifact cache directory rejects a symlink without changing its target" {
     );
 }
 
-test "project config overrides user defaults except for cache opt-in" {
+test "project config overrides user defaults but cannot re-enable a disabled cache" {
     const merged = try mergeProjectConfig(
         std.testing.allocator,
         .{
