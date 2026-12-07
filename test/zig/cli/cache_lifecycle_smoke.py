@@ -136,7 +136,7 @@ def run(binary):
         # Early configuration failures must not close stdin and hide their real
         # diagnostic behind a BrokenPipe error in the parent process.
         for configuration, extra_env, diagnostic in (
-            ('cache = true\njobs = 4\n', {}, b'JobsRequireParallel'),
+            ('parallel = false\njobs = 4\n', {}, b'JobsRequireParallel'),
             ('cache = "invalid"\n', {}, b'InvalidProjectConfig'),
             ('cache = true\n', {'OKSOLC_CACHE_AUTH_KEY': 'invalid'}, b'InvalidCacheAuthenticationKey'),
         ):
