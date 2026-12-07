@@ -2843,10 +2843,10 @@ fn writeMainHelp(io: std.Io) !void {
         \\usage:
         \\  oksolc --standard-json [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--no-cache]
         \\  oksolc browse [--request FILE | SOURCE...] [--import-output FILE] [--database FILE] [--port 8080]
-        \\  oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
-        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
-        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]
-        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
+        \\  oksolc compile [-o FILE] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
+        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
+        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [-j JOBS] [--no-cache]
+        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [-j JOBS] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
         \\  oksolc cache stats
         \\  oksolc cache prune [--max-bytes SIZE] [--max-entries ENTRIES]
         \\  oksolc install [--base-path PATH] [--jobs JOBS]
@@ -2864,7 +2864,7 @@ fn writeMainHelp(io: std.Io) !void {
 fn writeCompileHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
-        "usage: oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
+        "usage: oksolc compile [-o FILE] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &compile_params, .{});
 }
@@ -2873,7 +2873,7 @@ fn writeStandardJsonHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] " ++
+            "[--allow-paths PATHS] [-j JOBS] [--no-cache] [--progress] " ++
             "[--profile-optimizer FILE] [INPUT]\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &standard_json_params, .{});
@@ -2883,7 +2883,7 @@ fn writeServeHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]\n\n" ++
+            "[--allow-paths PATHS] [-j JOBS] [--no-cache]\n\n" ++
             "Watch source-path in oksolc.toml (default: src), compiling roots and used imports.\n" ++
             "Emit Standard JSON per line; --browse publishes live SQL snapshots at localhost:8080.\n" ++
             "--stdio selects Content-Length framed requests instead.\n\n",
@@ -2896,7 +2896,7 @@ fn writeWatchHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] " ++
+            "[--allow-paths PATHS] [-j JOBS] " ++
             "[--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT\n\n" ++
             "Watch a Standard JSON file. Without -o, each compact response is written to stdout.\n\n",
     );
