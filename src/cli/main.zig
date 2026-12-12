@@ -2527,7 +2527,12 @@ const FileSourceLoader = struct {
             var iterator = std.mem.splitScalar(u8, paths, ',');
             while (iterator.next()) |path| {
                 if (path.len == 0) return error.InvalidAllowedPath;
-                try self.addRoot(path, false);
+                // A missing allowed root grants nothing, and solc ignores it.
+                // Forge always passes `<root>/lib`, which many projects lack.
+                self.addRoot(path, false) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
             }
         }
         return self;
@@ -3078,6 +3083,41 @@ test "filesystem source loader searches includes and only directly addresses all
     }
     switch (try loader.readPathAlloc(std.testing.allocator, "Direct.sol")) {
         .not_found => {},
+        else => return error.UnexpectedSourceReadResult,
+    }
+}
+
+test "filesystem source loader skips allow roots that do not exist" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.createDirPath(std.testing.io, "base");
+    try temporary.dir.writeFile(std.testing.io, .{
+        .sub_path = "base/Inside.sol",
+        .data = "contract Inside {}",
+    });
+    const base_path = try std.testing.allocator.print(
+        ".zig-cache/tmp/{s}/base",
+        .{&temporary.sub_path},
+    );
+    defer std.testing.allocator.free(base_path);
+    const allow_paths = try std.testing.allocator.print(
+        "{s},{s}/lib",
+        .{ base_path, base_path },
+    );
+    defer std.testing.allocator.free(allow_paths);
+    var loader = try FileSourceLoader.init(
+        std.testing.allocator,
+        std.testing.io,
+        .{ .base_path = base_path, .allow_paths = allow_paths },
+    );
+    defer loader.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), loader.roots.items.len);
+    switch (try loader.readPathAlloc(std.testing.allocator, "./Inside.sol")) {
+        .contents => |contents| {
+            defer std.testing.allocator.free(contents);
+            try std.testing.expectEqualStrings("contract Inside {}", contents);
+        },
         else => return error.UnexpectedSourceReadResult,
     }
 }
