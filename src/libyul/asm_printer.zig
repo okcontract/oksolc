@@ -17,6 +17,10 @@ const Stream = @import("asm_stream.zig");
 pub const SourceIndexName = Stream.SourceIndexName;
 pub const PrintError = Stream.PrintError;
 
+/// Borrows the dialect, source index and provider for the printer's lifetime.
+/// Source names in the last rendered location must remain valid while the
+/// printer is reused. Each `render*` call returns an independent byte slice
+/// that the caller frees with the allocator passed to `init`.
 pub const AsmPrinter = struct {
     allocator: std.mem.Allocator,
     dialect: ASTModule.Dialect,
@@ -41,6 +45,7 @@ pub const AsmPrinter = struct {
         };
     }
 
+    /// The caller owns the result and frees it with `allocator`.
     pub fn format(
         allocator: std.mem.Allocator,
         ast: *const ASTModule.AST,
@@ -58,6 +63,7 @@ pub const AsmPrinter = struct {
         return printer.renderBlock(ast.root());
     }
 
+    /// The caller owns the result and frees it with `allocator`.
     pub fn formatDefault(
         allocator: std.mem.Allocator,
         ast: *const ASTModule.AST,
@@ -144,6 +150,7 @@ pub const AsmPrinter = struct {
     }
 };
 
+/// The caller owns the result and frees it with `allocator`.
 pub fn formatSourceLocation(
     allocator: std.mem.Allocator,
     location: SourceLocation,

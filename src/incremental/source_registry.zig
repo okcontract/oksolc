@@ -3,8 +3,8 @@
 
 //! Stable source-name interning with transactional revision replacement.
 //!
-//! A registry owns canonical names and committed source contents for its
-//! lifetime. A revision is first assembled in isolated candidate storage, so
+//! The registry retains committed names until deinit. A commit can replace
+//! or remove source contents. A revision is built in candidate storage, so
 //! allocation or compilation failure can abort without changing stable IDs or
 //! the preceding revision. Historical tombstones retain only their identity;
 //! active-source work never scans the full ID history.
@@ -343,6 +343,9 @@ pub const SourceRegistry = struct {
         return self.ids_by_name.get(name);
     }
 
+    /// Borrows a record from the visible revision. Reacquire it after any
+    /// registry mutation, including a failed operation that may grow storage.
+    /// Only the ID is stable across revisions once committed.
     pub fn record(self: *const SourceRegistry, id: SourceId) ?*const SourceRecord {
         if (self.candidateConst()) |candidate| {
             const index = candidate.record_indices.get(id) orelse return null;
@@ -352,17 +355,20 @@ pub const SourceRegistry = struct {
         return if (result.active) result else null;
     }
 
+    /// Borrows the visible parse order until the next mutation or deinit.
     pub fn parseOrder(self: *const SourceRegistry) []const SourceId {
         if (self.candidateConst()) |candidate| return candidate.parse_order.items;
         return self.parse_order.items;
     }
 
+    /// Borrows active IDs until the next mutation or deinit.
     pub fn activeIds(self: *const SourceRegistry) []const SourceId {
         if (self.candidateConst()) |candidate| return candidate.active_ids.items;
         return self.active_ids.items;
     }
 
     /// IDs changed by the candidate/last committed revision, including removals.
+    /// The slice is borrowed until the next mutation or deinit.
     pub fn changedIds(self: *const SourceRegistry) []const SourceId {
         if (self.candidateConst()) |candidate| return candidate.changed_ids.items;
         return self.changed_ids.items;
@@ -380,6 +386,8 @@ pub const SourceRegistry = struct {
         return if (entry.last_change_revision == self.revision) .removed else .none;
     }
 
+    /// Returns a snapshot independent of registry storage. The caller frees
+    /// the slice with `allocator`. IDs from an aborted candidate may be reused.
     pub fn sortedActiveIdsAlloc(
         self: *const SourceRegistry,
         allocator: std.mem.Allocator,
