@@ -132,7 +132,8 @@ const test_params = clap.parseParamsComptime(
     \\--allow-internal-expect-revert   Accept a revert at the depth that registered the expectation.
     \\--isolate                       Run direct test calls and deployments as separate transactions (default).
     \\--no-isolate                    Share transaction-local state between calls from the test harness.
-    \\--test-env <ASSIGNMENT>...      Explicit NAME=VALUE entries for test environment calls.
+    \\--test-env <ASSIGNMENT>...      Set NAME=VALUE for tests. *_RPC and *_RPC_URL grant access to the exact URL.
+    \\--allow-fork-rpc <URL>...       Allow one exact HTTP(S) fork URL per option, for this run only.
     \\--trust-fork-rpc                Trust RPC state without proofs. Repeat on each failure replay.
     \\--show-logs                     Write Solidity console messages to stderr.
     \\--allow-read <PATH>...         Select readable project paths (default: working directory and descendants).
@@ -158,6 +159,7 @@ const test_parsers = .{
     .GAS = clap.parsers.int(u64, 10),
     .SEED = clap.parsers.int(u64, 0),
     .ASSIGNMENT = clap.parsers.string,
+    .URL = clap.parsers.string,
     .TEXT = clap.parsers.string,
     .SOURCE = clap.parsers.string,
 };
@@ -574,6 +576,7 @@ fn reportTestError(io: std.Io, err: anyerror) !void {
         error.InvalidFoundryTestConfig => "Check the syntax and test settings in foundry.toml.",
         error.FileNotFound => "A required file or directory could not be found.",
         error.InvalidTestEnvironmentAssignment => "Pass each --test-env assignment as NAME=VALUE.",
+        error.InvalidForkRpcUrl => "Pass --allow-fork-rpc a complete HTTP(S) URL without user information or a fragment.",
         error.UnknownRuntimeFork => "Choose a supported Ethereum fork with --fork.",
         error.IncompatibleEvmVersion => "Choose an --evm-version supported by the runtime fork.",
         error.UnknownEvmVersion => "Choose a supported Solidity --evm-version.",
@@ -725,7 +728,7 @@ fn nativeTestCommand(
         .isolate = isolate,
         .allow_internal_expect_revert = args.@"allow-internal-expect-revert" != 0 or (foundry.allow_internal_expect_revert orelse false),
         .variables = fork_env.entries,
-        .public_rpcs = if (fork_env.enabled) &rpc_directory else null,
+        .rpc_access = try public_rpc.Access.init(args.@"allow-fork-rpc", fork_env.entries, if (fork_env.enabled) &rpc_directory else null),
         .show_logs = args.@"show-logs" != 0,
         .profile_invariants = args.@"profile-invariants" != 0,
         .test_jobs = test_jobs,
@@ -911,7 +914,8 @@ fn testRerunArgs(arena: std.mem.Allocator, parsed: anytype, global_no_cache: boo
     inline for (test_params) |param| {
         const name = comptime param.names.long orelse continue;
         if (comptime std.mem.eql(u8, name, "rerun") or std.mem.eql(u8, name, "rerun-failed") or std.mem.eql(u8, name, "fuzz-seed") or
-            std.mem.eql(u8, name, "profile-optimizer") or std.mem.eql(u8, name, "test-env")) continue;
+            std.mem.eql(u8, name, "profile-optimizer") or std.mem.eql(u8, name, "test-env") or
+            std.mem.eql(u8, name, "allow-fork-rpc")) continue;
         const flag = "--" ++ name;
         const value = @field(parsed.args, name);
         switch (param.takes_value) {

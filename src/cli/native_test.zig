@@ -57,7 +57,7 @@ pub const Runtime = struct {
 
 pub const Options = struct {
     rpc_endpoints: test_config.Settings.Endpoints = .empty,
-    public_rpcs: ?*@import("native_test_public_rpc.zig").Directory = null,
+    rpc_access: @import("native_test_public_rpc.zig").Access = .{},
     fork_state_access: evm.rpc_fork.StateAccess = .proofs,
     runtime: Runtime,
     code_size_limit: ?usize = null,
@@ -444,6 +444,7 @@ fn writeSuite(term: std.Io.Terminal, allocator: std.mem.Allocator, options: Opti
     var replay: ?Row = null;
     var failure_lines: usize = 0;
     var denied_read = false;
+    var denied_rpc = false;
     for (rows) |row| {
         const outcome = row.outcome;
         const failed = isFailure(outcome.status);
@@ -474,6 +475,7 @@ fn writeSuite(term: std.Io.Terminal, allocator: std.mem.Allocator, options: Opti
         try writeOutcome(term, outcome);
         if (outcome.detail) |detail| {
             if (outcome.status == .unsupported and std.mem.startsWith(u8, detail.raw(), "TestFileReadDenied")) denied_read = true;
+            if (outcome.status == .unsupported and std.mem.startsWith(u8, detail.raw(), "ForkRpcNotAllowed")) denied_rpc = true;
         }
         if (failed) {
             failure_lines += 1;
@@ -483,6 +485,7 @@ fn writeSuite(term: std.Io.Terminal, allocator: std.mem.Allocator, options: Opti
         }
     }
     if (denied_read) try term.writer.writeAll("         Disk reads default to project files under the working directory. Use --allow-read PATH to select readable files or directories.\n");
+    if (denied_rpc) try term.writer.writeAll("         Fork RPC access requires permission. Use --allow-fork-rpc URL for each endpoint you trust.\n");
     if (replay) |row| {
         try writeRerun(term, allocator, options, row);
         if (failure_lines > 1) try term.writer.writeAll("         Use --verbose for every failure's rerun command.\n");
@@ -558,6 +561,7 @@ fn writeRerun(term: std.Io.Terminal, allocator: std.mem.Allocator, options: Opti
     }
     try writer.writeByte('\n');
     if (options.variables.len != 0) try writer.writeAll("  Include your original --test-env assignments when rerunning\n");
+    if (options.rpc_access.explicit.len != 0) try writer.writeAll("  Repeat your --allow-fork-rpc options when rerunning\n");
 }
 
 fn shellQuote(writer: *std.Io.Writer, arg: []const u8) !void {
@@ -698,7 +702,7 @@ const TestWorker = struct {
         self.host = .{
             .io = process.io,
             .rpc_endpoints = options.rpc_endpoints,
-            .forks = .{ .ethereum_fork = options.runtime.fork, .state_access = options.fork_state_access, .public_rpcs = options.public_rpcs },
+            .forks = .{ .ethereum_fork = options.runtime.fork, .state_access = options.fork_state_access, .rpc_access = options.rpc_access },
             .allocator = process.gpa,
             .fixture = .{ .environment = evm.TestHost.Environment.init(config) },
             .json_fixtures = .{ .arena = .init(process.gpa) },
@@ -1476,6 +1480,7 @@ fn hostFailure(allocator: std.mem.Allocator, host: *Host, err: anyerror, phase: 
         error.UnsupportedConsoleCall,
         error.AssumptionRejected,
         error.TestFileReadDenied,
+        error.ForkRpcNotAllowed,
         error.UnknownTestArtifact,
         error.UnlinkedTestArtifact,
         => .unsupported,

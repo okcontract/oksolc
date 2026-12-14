@@ -749,9 +749,7 @@ pub const Host = struct {
             rest = rest[end + 1 ..];
         }
         try result.writer.writeAll(rest);
-        const url = result.written();
-        if (self.forks.public_rpcs != null and @import("native_test_public_rpc.zig").chainId(url) != null) return result.toOwnedSlice();
-        if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return error.UnknownForkEndpoint;
+        // Source.open checks the entire expanded value against the caller's grants.
         return result.toOwnedSlice();
     }
 

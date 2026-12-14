@@ -43,7 +43,7 @@ const Working = struct {
 };
 
 pub const Forks = struct {
-    public_rpcs: ?*public_rpc.Directory = null,
+    rpc_access: public_rpc.Access = .{},
     sources: std.ArrayList(*public_rpc.Source) = .empty,
     revisions: std.ArrayList(Revision) = .empty,
     working: ?*Working = null,
@@ -95,7 +95,7 @@ pub const Forks = struct {
         try self.sources.ensureUnusedCapacity(a, 1);
         const f = try a.create(public_rpc.Source);
         errdefer a.destroy(f);
-        try f.open(a, io, self.public_rpcs, url, n, self.state_access);
+        try f.open(a, io, self.rpc_access, url, n, self.state_access);
         const id = self.sources.items.len;
         self.sources.appendAssumeCapacity(f);
         return id;

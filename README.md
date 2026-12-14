@@ -306,7 +306,8 @@ Setting `--fuzz-runs`, `--invariant-runs`, or `--invariant-depth` to zero
 marks the corresponding selected tests as `unsupported` and returns exit
 code 1. Use `--match-contract` or `--match-test` to run a subset instead.
 
-For RPC-backed tests, define an endpoint alias in `foundry.toml`.
+Fork cheatcodes have no network access by default. For RPC-backed tests,
+define an endpoint alias in `foundry.toml`.
 
 ```toml
 [rpc_endpoints]
@@ -314,10 +315,29 @@ mainnet = "${MAINNET_RPC_URL}"
 ```
 
 A Solidity fixture can call `vm.createSelectFork("mainnet", blockNumber)`.
-Pass the endpoint explicitly with
-`oksolc test --test-env "MAINNET_RPC_URL=$MAINNET_RPC_URL"`. The default
-verifies account and storage proofs against the selected block. Use
-`--trust-fork-rpc` to read historical state directly from a trusted provider.
+Pass the endpoint with `oksolc test --test-env "MAINNET_RPC_URL=$MAINNET_RPC_URL"`.
+Assignments to names ending in `_RPC` or `_RPC_URL` let tests read the value
+and use that exact HTTP(S) URL for forks. With repeated assignments to a
+name, only the last one applies.
+
+Use `--allow-fork-rpc` for literal URLs in Solidity or project configuration.
+For example, to allow a local Anvil node, run
+`oksolc test --allow-fork-rpc http://127.0.0.1:8545`. Repeat the option for
+each trusted URL. The full HTTP(S) URL after alias and variable expansion
+must match exactly, including port, path and query. URLs with user info or
+fragments are unsupported. Project settings and `vm.setEnv` cannot grant
+access. Supply the same permissions again when replaying failures.
+
+`RUN_FORK_TESTS=true` opts into Ethereum mainnet, Optimism, Base and
+Arbitrum One. The runner uses the corresponding `MAINNET_RPC_URL`,
+`OPTIMISM_RPC_URL`, `BASE_RPC_URL` and `ARBITRUM_RPC_URL` settings. For
+networks without a configured URL, this opts into trusting ChainList to
+supply endpoints. Use explicit URLs alone to restrict which hosts the
+runner can contact.
+
+By default the runner verifies account and storage proofs against the
+selected block. Use `--trust-fork-rpc` to read historical state directly from
+a trusted provider. This flag changes proof verification only.
 If the saved failures came from a trusted run, repeat the flag with
 `oksolc test --rerun-failed --trust-fork-rpc`. Without it, the replay stops
 before contacting the provider and leaves the failure history intact.

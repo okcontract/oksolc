@@ -10,6 +10,8 @@ The default Solidity compatibility target remains `0.8.39`.
   and [okevm](https://github.com/okcontract/okevm). The runner reads Foundry
   profiles and supports test filters, JSON reports and rerunning failures.
 - Fork RPC state at a pinned block with account and storage proofs by default.
+  Allow exact URLs with `--allow-fork-rpc` or explicit `--test-env` assignments
+  to names ending in `_RPC` or `_RPC_URL`.
   Use `--trust-fork-rpc` when a trusted endpoint does not serve proofs.
 - Debug builds discover a sibling `../okevm` checkout automatically. Release
   builds omit the runner by default. Run `sh build_support/checkout-okevm.sh`

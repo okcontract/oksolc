@@ -683,6 +683,53 @@ def check_partial_replay_options(compiler, project, env):
     assert retried['testB(uint256)']['fuzz']['seed'] == 2, retried
 
 
+def check_fork_authorization(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function createFork(string calldata) external returns (uint256);
+    function createFork(string calldata, uint256) external returns (uint256);
+    function createSelectFork(string calldata) external returns (uint256);
+    function createSelectFork(string calldata, uint256) external returns (uint256);
+    function setEnv(string calldata, string calldata) external;
+}
+contract Suite {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    function testRaw() public { vm.createFork("https://raw.invalid"); }
+    function testAlias() public { vm.createSelectFork("literal", 1); }
+    function testSuffix() public { vm.createFork("extended", 1); }
+    function testOverride() public {
+        vm.setEnv("TEST_RPC", "https://different.invalid");
+        vm.createSelectFork("configured");
+    }
+}
+''')
+    (project / 'foundry.toml').write_text('''
+[rpc_endpoints]
+literal = "http://project.invalid"
+configured = "${TEST_RPC}"
+extended = "${TEST_RPC}/extra"
+''')
+    env = dict(env, RUN_FORK_TESTS='false')
+    options = ['--test-env', 'TEST_RPC=https://approved.invalid']
+    expected = {f'test{name}()': 'unsupported' for name in ('Raw', 'Alias', 'Suffix', 'Override')}
+    for extra in ([], ['--trust-fork-rpc', '--allow-fork-rpc', 'https://other.invalid']):
+        rows = expect_outcomes(run(compiler, project, env, *options, *extra), expected)
+        assert all(row['detail'].startswith('ForkRpcNotAllowed') for row in rows.values()), rows
+
+    # A grant for an unrelated endpoint must stay out of output and replay history.
+    url = 'https://private.invalid/token'
+    preview = subprocess.run([compiler, 'test', '--no-cache', '--match-test', 'testRaw',
+                              '--allow-fork-rpc', url], cwd=project, env=env,
+                             text=True, capture_output=True, timeout=90)
+    assert preview.returncode == 1 and 'ForkRpcNotAllowed' in preview.stdout, preview
+    assert '--allow-fork-rpc' in preview.stdout and url not in preview.stdout + preview.stderr, preview
+    assert url not in failure_history(project, env).read_text()
+    source = project / 'test/Case.t.sol'
+    source.write_text(source.read_text().replace('https://raw.invalid', url))
+    rows = expect_outcomes(run(compiler, project, env, '--rerun-failed'), {'testRaw()': 'unsupported'})
+    assert rows['testRaw()']['detail'].startswith('ForkRpcNotAllowed'), rows
+
+
 def check_trusted_replay(compiler, project, env):
     write_project(project, 'contract Suite { function testA() public pure { revert(); } }')
     failed = {'testA()': 'failed'}
@@ -934,6 +981,7 @@ def main():
         check_rerun_failed(compiler, root / 'retry', env)
         check_incomplete_replay(compiler, root / 'incomplete-replay', env)
         check_partial_replay_options(compiler, root / 'partial-replay', env)
+        check_fork_authorization(compiler, root / 'fork-authorization', env)
         check_trusted_replay(compiler, root / 'trusted-replay', env)
         check_warm_progress(compiler, root / 'warm', env)
 

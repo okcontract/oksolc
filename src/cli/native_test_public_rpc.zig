@@ -45,11 +45,50 @@ pub fn environment(a: A, explicit: []const []const u8, env: *const std.process.E
     return .{ .enabled = enabled, .entries = try entries.toOwnedSlice(a) };
 }
 
-pub fn chainId(url: []const u8) ?u64 {
+fn chainId(url: []const u8) ?u64 {
     const id = std.mem.cutPrefix(u8, url, "chainlist://") orelse return null;
     if (id.len == 0 or std.mem.findNone(u8, id, "0123456789") != null) return null;
     return std.fmt.parseInt(u64, id, 10) catch null;
 }
+
+fn httpUrl(url: []const u8) bool {
+    if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return false;
+    for (url) |c| if (c <= ' ' or c == 0x7f or c == '\\') return false;
+    const uri = std.Uri.parse(url) catch return false;
+    return uri.host != null and uri.fragment == null and uri.user == null and uri.password == null;
+}
+
+/// Only invocation inputs grant access. Project aliases and the mutable test
+/// environment can select a destination but cannot add one.
+pub const Access = struct {
+    explicit: []const []const u8 = &.{},
+    variables: []const []const u8 = &.{},
+    directory: ?*Directory = null,
+
+    pub fn init(explicit: []const []const u8, variables: []const []const u8, directory: ?*Directory) !Access {
+        for (explicit) |url| if (!httpUrl(url)) return error.InvalidForkRpcUrl;
+        return .{ .explicit = explicit, .variables = variables, .directory = directory };
+    }
+
+    fn authorize(self: Access, requested: []const u8) ![]const u8 {
+        if (chainId(requested) != null) {
+            // Discovery is limited to the networks still using their defaults.
+            if (self.directory != null) inline for (networks) |net| {
+                if (std.mem.eql(u8, net[1], requested) and
+                    std.mem.eql(u8, assignment(self.variables, net[0]) orelse "", requested)) return net[1];
+            };
+            return error.ForkRpcNotAllowed;
+        }
+        if (!httpUrl(requested)) return error.UnknownForkEndpoint;
+        for (self.explicit) |url| if (std.mem.eql(u8, url, requested)) return url;
+        for (self.variables, 0..) |entry, i| {
+            const pair = std.mem.cutScalar(u8, entry, '=') orelse continue;
+            if (!std.mem.endsWith(u8, pair[0], "_RPC") and !std.mem.endsWith(u8, pair[0], "_RPC_URL")) continue;
+            if (std.mem.eql(u8, pair[1], requested) and assignment(self.variables[i + 1 ..], pair[0]) == null) return pair[1];
+        }
+        return error.ForkRpcNotAllowed;
+    }
+};
 
 // Bound DNS, connect, TLS and response time together. Join the task before its
 // caller-owned buffers go out of scope, including when cancellation races success.
@@ -227,12 +266,13 @@ pub const Source = struct {
     turn: usize = 0,
     mutex: Io.Mutex = .init,
 
-    pub fn open(self: *Source, a: A, io: Io, directory: ?*Directory, url: []const u8, height: ?u64, mode: evm.rpc_fork.StateAccess) !void {
+    pub fn open(self: *Source, a: A, io: Io, access: Access, requested: []const u8, height: ?u64, mode: evm.rpc_fork.StateAccess) !void {
+        const url = try access.authorize(requested);
         const id = chainId(url) orelse {
             self.* = .{ .anchor = try Fork.initWithStateAccess(a, io, url, height, mode) };
             return;
         };
-        const chain = (directory orelse return error.PublicForksDisabled).get(io, id) catch |err| {
+        const chain = (access.directory orelse return error.PublicForksDisabled).get(io, id) catch |err| {
             reportUnavailable("header", id, height, mode, err);
             return err;
         };
@@ -376,6 +416,28 @@ pub const Source = struct {
     }
 };
 
+test "fork permissions match whole URLs and only effective RPC assignments" {
+    const local = "http://127.0.0.1:8545";
+    const endpoint = "https://rpc.example/path?key=value";
+    const none: Access = .{};
+    try std.testing.expectError(error.ForkRpcNotAllowed, none.authorize(local));
+    try std.testing.expectError(error.ForkRpcNotAllowed, none.authorize(endpoint));
+    try std.testing.expectError(error.InvalidForkRpcUrl, Access.init(&.{"rpc.example"}, &.{}, null));
+    const access = try Access.init(&.{ local, endpoint }, &.{
+        "SITE=https://site.example",
+        "TEST_RPC=https://old.example",
+        "TEST_RPC=https://current.example",
+        "OTHER_RPC_URL=https://other.example",
+    }, null);
+    for ([_][]const u8{ local, endpoint, "https://current.example", "https://other.example" }) |url| {
+        try std.testing.expectEqualStrings(url, try access.authorize(url));
+    }
+    for ([_][]const u8{
+        "https://site.example", "https://old.example", "http://127.0.0.1:8546",
+        "https://rpc.example",  endpoint ++ "2",       local ++ "/extra",
+    }) |url| try std.testing.expectError(error.ForkRpcNotAllowed, access.authorize(url));
+}
+
 test "fork environment is opt-in, scoped, and honors explicit assignments" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
@@ -394,6 +456,17 @@ test "fork environment is opt-in, scoped, and honors explicit assignments" {
     try std.testing.expectEqualStrings("chainlist://42161", assignment(result.entries, "ARBITRUM_RPC_URL").?);
     try std.testing.expect(assignment(result.entries, "PRIVATE") == null);
     try std.testing.expect(!(try environment(a, &.{"RUN_FORK_TESTS=false"}, &env)).enabled);
+
+    var directory = Directory.init(std.testing.allocator);
+    defer directory.deinit();
+    const access = try Access.init(&.{}, result.entries, &directory);
+    try std.testing.expectEqualStrings("https://operator.example", try access.authorize("https://operator.example"));
+    try std.testing.expectEqualStrings("chainlist://42161", try access.authorize("chainlist://42161"));
+    try std.testing.expectError(error.ForkRpcNotAllowed, access.authorize("chainlist://1"));
+    try std.testing.expectError(error.ForkRpcNotAllowed, access.authorize("chainlist://999"));
+    try std.testing.expectError(error.ForkRpcNotAllowed, access.authorize("https://unlisted.example"));
+    const disabled = try Access.init(&.{}, result.entries, null);
+    try std.testing.expectError(error.ForkRpcNotAllowed, disabled.authorize("chainlist://42161"));
 }
 
 test "fork environment releases generated entries on allocation failure" {
