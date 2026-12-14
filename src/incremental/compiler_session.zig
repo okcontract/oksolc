@@ -2240,6 +2240,7 @@ const ExactResponseRaceWorker = struct {
 };
 
 test "Solidity coherence is rechecked after a persistent response copy" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const first_input =
         \\{"language":"Solidity","sources":{"A.sol":{"content":"contract A {}"}},"settings":{"stopAfter":"parsing"}}
     ;
@@ -2288,13 +2289,14 @@ test "Solidity coherence is rechecked after a persistent response copy" {
         .failed = &failed,
     };
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = .limited(1),
+        .concurrent_limit = .limited(1),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var group: std.Io.Group = .init;
-    group.async(io, ExactResponseRaceWorker.run, .{&worker});
+    defer group.cancel(io);
     defer probe_store.release_get.store(true, .release);
+    try group.concurrent(io, ExactResponseRaceWorker.run, .{&worker});
 
     var wait_iterations: usize = 0;
     while (!probe_store.get_entered.load(.acquire) and
@@ -2303,13 +2305,7 @@ test "Solidity coherence is rechecked after a persistent response copy" {
     {
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
-    if (!probe_store.get_entered.load(.acquire)) {
-        probe_store.release_get.store(true, .release);
-        try group.await(io);
-        try std.testing.expect(!failed.load(.acquire));
-        try std.testing.expect(probe_store.get_entered.load(.acquire));
-        return;
-    }
+    try std.testing.expect(probe_store.get_entered.load(.acquire));
 
     // The presence preflight observed revision A. Commit B while the store is
     // copying A, then let the post-copy check reject and recompile A.
@@ -2491,6 +2487,7 @@ const CachedYulWorker = struct {
 };
 
 test "cached Yul responses do not wait for a Solidity frontend revision" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const yul_input =
         \\{"language":"Yul","sources":{"A.yul":{"content":"object \"A\" { code { stop() } }"}},"settings":{"outputSelection":{"*":{"*":["evm.bytecode.object"]}}}}
     ;
@@ -2503,7 +2500,6 @@ test "cached Yul responses do not wait for a Solidity frontend revision" {
     primed.deinit();
 
     var progress: BlockingSolidityProgress = .{};
-    defer progress.release.store(true, .release);
     var failed: std.atomic.Value(bool) = .init(false);
     var yul_completed: std.atomic.Value(bool) = .init(false);
     var solidity_worker: BlockingSolidityWorker = .{
@@ -2518,14 +2514,19 @@ test "cached Yul responses do not wait for a Solidity frontend revision" {
         .failed = &failed,
     };
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = .limited(2),
+        .concurrent_limit = .limited(2),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var group: std.Io.Group = .init;
-    group.async(io, BlockingSolidityWorker.run, .{&solidity_worker});
-    while (!progress.entered.load(.acquire)) std.atomic.spinLoopHint();
-    group.async(io, CachedYulWorker.run, .{&yul_worker});
+    defer group.cancel(io);
+    defer progress.release.store(true, .release);
+    try group.concurrent(io, BlockingSolidityWorker.run, .{&solidity_worker});
+    for (0..5_000) |_| {
+        if (progress.entered.load(.acquire)) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try group.concurrent(io, CachedYulWorker.run, .{&yul_worker});
 
     var wait_iterations: usize = 0;
     while (!yul_completed.load(.acquire) and wait_iterations < 2_000) : (wait_iterations += 1)
@@ -2563,6 +2564,7 @@ const ConcurrentSessionWorker = struct {
 };
 
 test "concurrent duplicate compilations share a real compiler session" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const input =
         \\{"language":"Yul","sources":{"A.yul":{"content":"object \"A\" { code { function f(a, b) -> r { r := add(mul(a, 7), b) } let x := f(calldataload(0), calldataload(32)) mstore(0, x) return(0, 32) } }"}},"settings":{"optimizer":{"enabled":true,"runs":500},"outputSelection":{"*":{"*":["evm.bytecode.object","evm.bytecode.opcodes"]}}}}
     ;
@@ -2590,11 +2592,14 @@ test "concurrent duplicate compilations share a real compiler session" {
     var failed: std.atomic.Value(bool) = .init(false);
     var workers: [worker_count]ConcurrentSessionWorker = undefined;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = .limited(worker_count),
+        .concurrent_limit = .limited(worker_count),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var group: std.Io.Group = .init;
+    // Release workers even if a later submission fails.
+    defer group.cancel(io);
+    defer release.store(true, .release);
     for (&workers) |*worker| {
         worker.* = .{
             .session = &session,
@@ -2604,9 +2609,12 @@ test "concurrent duplicate compilations share a real compiler session" {
             .release = &release,
             .failed = &failed,
         };
-        group.async(io, ConcurrentSessionWorker.run, .{worker});
+        try group.concurrent(io, ConcurrentSessionWorker.run, .{worker});
     }
-    while (ready.load(.acquire) != worker_count) std.atomic.spinLoopHint();
+    for (0..5_000) |_| {
+        if (ready.load(.acquire) == worker_count) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
     release.store(true, .release);
     try group.await(io);
     try std.testing.expect(!failed.load(.acquire));

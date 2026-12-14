@@ -795,6 +795,7 @@ test "object optimizer reuses portable optimized Yul and rebuilds analysis" {
 }
 
 test "object optimizer single-flight gate suppresses a duplicate producer" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const Waiter = struct {
         optimizer: *ObjectOptimizer,
         key: CacheKey,
@@ -823,25 +824,30 @@ test "object optimizer single-flight gate suppresses a duplicate producer" {
     );
     defer optimizer.deinit();
     const key = Keccak.keccak256("same optimizer input");
-    var owner = try optimizer.acquireEntry(key);
-    try std.testing.expect(owner.owner);
-    const payload = try ASTSnapshot.create(optimizer.storageAllocator(), &.{ .debug_data = .{ .ast_id = 7 } }, false);
 
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{
-        .async_limit = .limited(1),
+        .concurrent_limit = .limited(1),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var waiter: Waiter = .{ .optimizer = &optimizer, .key = key };
     var group: std.Io.Group = .init;
-    group.async(io, Waiter.run, .{&waiter});
-    while (optimizer.single_flight_wait_count.load(.acquire) == 0)
-        std.atomic.spinLoopHint();
+    defer group.cancel(io);
+    {
+        var owner = try optimizer.acquireEntry(key);
+        defer owner.release();
+        try std.testing.expect(owner.owner);
+        try group.concurrent(io, Waiter.run, .{&waiter});
+        for (0..5_000) |_| {
+            if (optimizer.single_flight_wait_count.load(.acquire) != 0) break;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        } else return error.Timeout;
 
-    owner.entry.state = .{ .ready = payload };
-    _ = optimizer.resident_byte_count.fetchAdd(payload.residentBytes(), .monotonic);
-    owner.entry.ready_size.store(@intCast(payload.residentBytes()), .release);
-    owner.release();
+        const payload = try ASTSnapshot.create(optimizer.storageAllocator(), &.{ .debug_data = .{ .ast_id = 7 } }, false);
+        owner.entry.state = .{ .ready = payload };
+        _ = optimizer.resident_byte_count.fetchAdd(payload.residentBytes(), .monotonic);
+        owner.entry.ready_size.store(@intCast(payload.residentBytes()), .release);
+    }
     try group.await(io);
     try std.testing.expect(!waiter.failed.load(.acquire));
     try std.testing.expect(waiter.acquired_ready.load(.acquire));
@@ -906,6 +912,7 @@ test "object optimizer evicts least recently used ready entries" {
 }
 
 test "object optimizer eviction cannot retire a replacement entry" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const Worker = struct {
         optimizer: *ObjectOptimizer,
 
@@ -957,7 +964,7 @@ test "object optimizer eviction cannot retire a replacement entry" {
         replacement_payload.destroy(optimizer.storageAllocator());
 
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{
-        .async_limit = .limited(1),
+        .concurrent_limit = .limited(1),
     });
     defer threaded.deinit();
     const io = threaded.io();
@@ -965,20 +972,18 @@ test "object optimizer eviction cannot retire a replacement entry" {
     const final_shard = &optimizer.shards[shard_count - 1];
     std.Io.Threaded.mutexLockUncancelable(&final_shard.mutex);
     var final_shard_locked = true;
-    var group_pending = true;
-    defer {
-        if (final_shard_locked)
-            std.Io.Threaded.mutexUnlock(&final_shard.mutex);
-        if (group_pending) group.cancel(io);
-    }
     var worker: Worker = .{ .optimizer = &optimizer };
-    group.async(io, Worker.run, .{&worker});
+    defer group.cancel(io);
+    defer if (final_shard_locked) std.Io.Threaded.mutexUnlock(&final_shard.mutex);
+    try group.concurrent(io, Worker.run, .{&worker});
 
     // The eviction worker retains the selected entry before reaching the
     // deliberately blocked final shard. Replace that key while its scan is
     // paused, reproducing the key-reuse window deterministically.
-    while (original.reference_count.load(.acquire) == 1)
-        std.atomic.spinLoopHint();
+    for (0..5_000) |_| {
+        if (original.reference_count.load(.acquire) != 1) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
     optimizer.retireEntry(key, original, false);
     var replacement: ?EntryLease = try optimizer.acquireEntry(key);
     defer if (replacement) |*lease| {
@@ -992,7 +997,6 @@ test "object optimizer eviction cannot retire a replacement entry" {
     std.Io.Threaded.mutexUnlock(&final_shard.mutex);
     final_shard_locked = false;
     try group.await(io);
-    group_pending = false;
 
     try std.testing.expect(!replacement.?.entry.retired.load(.acquire));
     try std.testing.expect(Helper.mappedEntry(&optimizer, key) == replacement.?.entry);

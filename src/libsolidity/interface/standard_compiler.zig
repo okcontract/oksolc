@@ -2859,20 +2859,14 @@ const ParallelGroup = struct {
 
 const ParallelGroupTestHarness = struct {
     const Control = struct {
-        owner_thread: std.Thread.Id,
         started: std.atomic.Value(bool) = .init(false),
         release: std.atomic.Value(bool) = .init(false),
         cleanup_started: std.atomic.Value(bool) = .init(false),
         observed_outstanding: std.atomic.Value(bool) = .init(false),
         finished: std.atomic.Value(bool) = .init(false),
-        ran_inline: std.atomic.Value(bool) = .init(false),
     };
 
     fn run(control: *Control) void {
-        if (std.Thread.getCurrentId() == control.owner_thread) {
-            control.ran_inline.store(true, .release);
-            return;
-        }
         control.started.store(true, .release);
         while (!control.release.load(.acquire))
             std.atomic.spinLoopHint();
@@ -2890,26 +2884,25 @@ const ParallelGroupTestHarness = struct {
     }
 };
 
-test "parallel group cancellation joins an outstanding async worker" {
+test "parallel group cancellation joins an outstanding worker" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
-        .async_limit = .limited(1),
+        .concurrent_limit = .limited(1),
     });
     defer threaded.deinit();
 
-    var control: ParallelGroupTestHarness.Control = .{
-        .owner_thread = std.Thread.getCurrentId(),
-    };
+    var control: ParallelGroupTestHarness.Control = .{};
     var group: ParallelGroup = .init(threaded.io());
     defer group.deinit();
     group.before_cancel_context = &control;
     group.before_cancel_fn = ParallelGroupTestHarness.beforeCancel;
-    group.async(ParallelGroupTestHarness.run, .{&control});
-
-    while (!control.started.load(.acquire) and !control.ran_inline.load(.acquire))
-        std.atomic.spinLoopHint();
+    try group.group.concurrent(group.io, ParallelGroupTestHarness.run, .{&control});
+    for (0..5_000) |_| {
+        if (control.started.load(.acquire)) break;
+        try std.Io.sleep(group.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
     group.deinit();
 
-    try std.testing.expect(!control.ran_inline.load(.acquire));
     try std.testing.expect(control.cleanup_started.load(.acquire));
     try std.testing.expect(control.observed_outstanding.load(.acquire));
     try std.testing.expect(control.finished.load(.acquire));
