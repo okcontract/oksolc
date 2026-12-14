@@ -602,6 +602,43 @@ contract SuiteB {
     assert conflict.returncode == 1 and 'Choose either' in conflict.stderr, conflict
 
 
+def check_incomplete_replay(compiler, project, env):
+    write_project(project, """
+contract Suite {
+    function testA() public pure { revert(); }
+    function testB() public pure { revert(); }
+}
+""")
+    source = project / 'test/Case.t.sol'
+    original = source.read_text()
+    missing = [{'source': 'test/Case.t.sol', 'contract': 'Suite', 'signature': 'testB()'}]
+    both = {'testA()': 'failed', 'testB()': 'failed'}
+    expect_outcomes(run(compiler, project, env), both)
+
+    # A partial selection must retain both current and unresolved failures
+    # without narrowing subsequent retries.
+    partial = run(compiler, project, env, '--rerun-failed', '--match-test', 'testA')
+    expect_outcomes(partial, {'testA()': 'failed'})
+    assert json.loads(partial.stdout)['unresolved'] == missing, partial
+    expect_outcomes(run(compiler, project, env, '--rerun-failed'), both)
+
+    source.write_text(original.replace('revert();', '', 1).replace('testB', 'testRenamed'))
+    retry = run(compiler, project, env, '--rerun-failed', '--overlap')
+    report = json.loads(retry.stdout)
+    assert retry.returncode == 1 and not report['passed'] and report['unresolved'] == missing, retry
+    assert [(r['signature'], r['outcome']['status']) for r in report['tests']] == [('testA()', 'passed')], retry
+    retry = subprocess.run([compiler, 'test', '--no-cache', '--rerun-failed', '--base-path', str(project)],
+                           cwd=project, env=env, text=True, capture_output=True, timeout=90)
+    assert retry.returncode == 1 and 'Incomplete replay' in retry.stdout and 'test/Case.t.sol:Suite.testB()' in retry.stdout, retry
+
+    source.unlink()
+    empty = run(compiler, project, env, '--rerun-failed')
+    assert empty.returncode == 1 and json.loads(empty.stdout)['unresolved'] == missing, empty
+    source.write_text(original.replace('revert();', ''))
+    expect_outcomes(run(compiler, project, env, '--rerun-failed'), {'testB()': 'passed'})
+    expect_outcomes(run(compiler, project, env, '--rerun-failed'), {})
+
+
 def check_warm_progress(compiler, project, env):
     write_project(project, '''
 import "../Value.sol";
@@ -826,6 +863,7 @@ def main():
         check_file_read_defaults(compiler, root / 'reads', env)
         check_halmos_discovery(compiler, root / 'halmos', env)
         check_rerun_failed(compiler, root / 'retry', env)
+        check_incomplete_replay(compiler, root / 'incomplete-replay', env)
         check_warm_progress(compiler, root / 'warm', env)
 
 

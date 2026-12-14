@@ -77,6 +77,7 @@ pub const Options = struct {
     json: bool,
     verbose: bool = false,
     rerun: ?[]const CaseId = null,
+    replay_history: ?*const history.Record = null,
     history_path: ?[]const u8 = null,
     history_record: history.Record = .{},
     rerun_args: []const []const u8 = &.{},
@@ -203,7 +204,28 @@ const Row = struct {
     contract: []const u8,
     signature: []const u8,
     outcome: Outcome,
+
+    fn caseId(self: *const Row) CaseId {
+        return .{ .source = self.source, .contract = self.contract, .signature = self.signature };
+    }
 };
+
+fn unresolvedCases(arena: std.mem.Allocator, ids: []const CaseId, rows: []const Row) ![]const CaseId {
+    if (rows.len == 0) return ids;
+    // History is sorted by full test ID. Results arrive in suite order.
+    const matched = try arena.alloc(bool, ids.len);
+    defer arena.free(matched);
+    @memset(matched, false);
+    for (rows) |*row| {
+        if (row.caseId().indexIn(ids)) |i| matched[i] = true;
+    }
+    var missing: std.ArrayList(CaseId) = .empty;
+    errdefer missing.deinit(arena);
+    for (ids, matched) |id, found| {
+        if (!found) try missing.append(arena, id);
+    }
+    return missing.items;
+}
 
 const Timing = struct {
     compile_ns: u64 = 0,
@@ -297,14 +319,20 @@ pub fn run(init: std.process.Init, compilation: *const Compilation, options: Opt
         .host_error => totals.host_errors += 1,
     };
     const empty_replay = if (options.rerun) |ids| ids.len == 0 else false;
-    const passed = !compile_errors and (rows.items.len > 0 or empty_replay) and totals.passed + totals.skipped == rows.items.len;
+    const unresolved: []const CaseId = if (!compile_errors and options.replay_history != null)
+        try unresolvedCases(results, options.replay_history.?.cases, rows.items)
+    else
+        &.{};
+    const passed = !compile_errors and unresolved.len == 0 and (rows.items.len > 0 or empty_replay) and totals.passed + totals.skipped == rows.items.len;
     if (!compile_errors and rows.items.len > 0) {
         if (options.history_path) |path| {
             var failures: std.ArrayList(CaseId) = .empty;
-            for (rows.items) |row| if (isFailure(row.outcome.status)) {
-                try failures.append(results, .{ .source = row.source, .contract = row.contract, .signature = row.signature });
+            for (rows.items) |*row| if (isFailure(row.outcome.status)) {
+                try failures.append(results, row.caseId());
             };
-            var record = options.history_record;
+            try failures.appendSlice(results, unresolved);
+            // A narrower replay filter must not hide missing cases on the next retry.
+            var record = if (unresolved.len != 0) options.replay_history.?.* else options.history_record;
             record.cases = failures.items;
             record.save(init.io, path) catch |err| {
                 try terminal.message(init.io, .yellow, "Warning", "Could not save test failures for --rerun-failed [{s}]", .{@errorName(err)});
@@ -322,6 +350,7 @@ pub fn run(init: std.process.Init, compilation: *const Compilation, options: Opt
             .timings = timing,
             .summary = totals,
             .tests = rows.items,
+            .unresolved = if (unresolved.len != 0) unresolved else null,
         }, .{ .emit_null_optional_fields = false }, &stdout.interface);
         try stdout.interface.writeByte('\n');
     } else {
@@ -335,6 +364,14 @@ pub fn run(init: std.process.Init, compilation: *const Compilation, options: Opt
                 std.mem.eql(u8, row.source, rows.items[end].source)) end += 1;
             try writeSuite(term, results, options, rows.items[first..end]);
             first = end;
+        }
+        if (unresolved.len != 0) {
+            try terminal.styled(term, .red, "Incomplete replay", .{});
+            try term.writer.writeAll("  Unresolved tests remain in failure history\n");
+            for (unresolved) |id| {
+                try term.writer.print("  {f}:{f}.{f}\n", .{ terminal.text(id.source), terminal.text(id.contract), terminal.text(id.signature) });
+            }
+            try term.writer.writeAll("Run oksolc test without --rerun-failed to refresh the history.\n");
         }
         if (compile_errors) {
             try terminal.styled(term, .red, "Tests blocked", .{});

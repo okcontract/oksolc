@@ -657,10 +657,13 @@ fn nativeTestCommand(
         try terminal.message(init.io, .yellow, "Warning", "Test failure history is unavailable [{s}]", .{@errorName(err)});
         break :unavailable null;
     };
-    var record: runner.history.Record = .{};
+    const previous = if (args.@"rerun-failed" != 0)
+        try runner.history.Record.load(scratch, init.io, history_path.?)
+    else
+        null;
+    var record: runner.history.Record = previous orelse .{};
     var replay_ids: ?[]const runner.history.CaseId = null;
-    if (args.@"rerun-failed" != 0) {
-        record = try runner.history.Record.load(scratch, init.io, history_path.?);
+    if (previous != null) {
         replay_ids = record.cases;
         inline for (@typeInfo(runner.history.SavedOptions).@"struct".field_names) |name| {
             const value = &@field(args.*, name);
@@ -739,6 +742,7 @@ fn nativeTestCommand(
         .json = args.json != 0,
         .verbose = args.verbose != 0,
         .rerun = replay_ids,
+        .replay_history = if (previous) |*saved| saved else null,
         .history_path = history_path,
         .history_record = record,
         .rerun_args = if (args.json == 0) try testRerunArgs(scratch, effective, global_no_cache, global_solc_version) else &.{},
@@ -762,6 +766,7 @@ fn nativeTestCommand(
         break :paths names.items.items;
     };
     if (paths.len == 0) {
+        if (previous != null) return runner.run(init, &.{}, run_options);
         return try terminal.fail(init.io, "No Solidity test sources found", .{});
     }
     var sources = try CompileInput.loadSourcesAt(init.gpa, init.io, paths, project.project_root);

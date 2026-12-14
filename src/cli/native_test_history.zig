@@ -32,11 +32,15 @@ pub const CaseId = struct {
         return a.order(b) == .lt;
     }
 
+    pub fn indexIn(self: CaseId, sorted: []const CaseId) ?usize {
+        return std.sort.binarySearch(CaseId, sorted, self, order);
+    }
+
     pub fn selected(ids: ?[]const CaseId, source: []const u8, contract: []const u8, signature: ?[]const u8) bool {
         const cases = ids orelse return true;
         const key: CaseId = .{ .source = source, .contract = contract, .signature = signature orelse "" };
         if (signature == null) return std.sort.binarySearch(CaseId, cases, key, suiteOrder) != null;
-        return std.sort.binarySearch(CaseId, cases, key, order) != null;
+        return key.indexIn(cases) != null;
     }
 };
 
