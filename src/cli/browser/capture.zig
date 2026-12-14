@@ -277,31 +277,50 @@ test "read-set manifests reject coerced fields and malformed entries before repl
         "[{}]",
         "[{\"name\":\"C.sol\",\"kind\":\"contents\"}]",
         "[{\"name\":\"C.sol\",\"kind\":\"contents\",\"sha256\":\"x\",\"extra\":true}]",
-        "[{\"name\":\"C.sol\",\"kind\":\"contents\",\"sha256\":\"x\",\"name\":\"C.sol\"}]",
         "[] []",
     }) |manifest| try expectRejectedManifest(manifest);
 }
 
+test "duplicate manifest fields are rejected even when the JSON object cannot grow" {
+    const manifest = "[{\"name\":\"C.sol\",\"kind\":\"contents\",\"sha256\":\"x\",\"name\":\"C.sol\"}]";
+    // ArrayHashMap.getOrPut can find an existing key after a failed allocation.
+    // The parser then reports DuplicateField, which checkAllAllocationFailures
+    // would mistake for a swallowed OutOfMemory. Exercise every failure point.
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = index,
+            .resize_fail_index = 0,
+        });
+        checkManifestRejection(failing.allocator(), manifest) catch |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(failing.has_induced_failure),
+            else => return err,
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+}
+
 fn expectRejectedManifest(manifest: []const u8) !void {
     var deterministic = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(deterministic.allocator(), struct {
-        const Fixture = struct {
-            reads: usize = 0,
+    try std.testing.checkAllAllocationFailures(deterministic.allocator(), checkManifestRejection, .{manifest});
+}
 
-            fn read(context: ?*anyopaque, allocator: std.mem.Allocator, _: []const u8, _: []const u8) solidity.standard_json.SourceReadError!solidity.standard_json.SourceReadResult {
-                const self: *@This() = @ptrCast(@alignCast(context.?));
-                self.reads += 1;
-                return .{ .contents = try allocator.dupe(u8, "contract C {}") };
-            }
-        };
+fn checkManifestRejection(allocator: std.mem.Allocator, manifest: []const u8) !void {
+    const Fixture = struct {
+        reads: usize = 0,
 
-        fn run(allocator: std.mem.Allocator, input: []const u8) !void {
-            var fixture: Fixture = .{};
-            var capture: Capture = .{ .allocator = allocator, .loader = .{ .context = &fixture, .read_fn = Fixture.read } };
-            defer capture.deinit();
-            try std.testing.expect(!try capture.restore(allocator, input));
-            try std.testing.expectEqual(@as(usize, 0), fixture.reads);
-            try std.testing.expectEqual(@as(usize, 0), capture.sources.count());
+        fn read(context: ?*anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) solidity.standard_json.SourceReadError!solidity.standard_json.SourceReadResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.reads += 1;
+            return .{ .contents = try a.dupe(u8, "contract C {}") };
         }
-    }.run, .{manifest});
+    };
+    var fixture: Fixture = .{};
+    var capture: Capture = .{ .allocator = allocator, .loader = .{ .context = &fixture, .read_fn = Fixture.read } };
+    defer capture.deinit();
+    const restored = capture.restore(allocator, manifest);
+    try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+    try std.testing.expectEqual(@as(usize, 0), capture.sources.count());
+    try std.testing.expect(!try restored);
 }
