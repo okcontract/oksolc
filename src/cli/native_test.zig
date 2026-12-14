@@ -1492,6 +1492,8 @@ fn hostFailure(allocator: std.mem.Allocator, host: *Host, err: anyerror, phase: 
         error.UnlinkedTestArtifact,
         => .unsupported,
         error.TestAssertionFailed,
+        error.SignedReplayInsufficientBalance,
+        error.SignedReplayBalanceOverflow,
         error.ExpectedRevertNotObserved,
         error.RevertReasonMismatch,
         error.ExpectedEventNotObserved,
@@ -1500,10 +1502,14 @@ fn hostFailure(allocator: std.mem.Allocator, host: *Host, err: anyerror, phase: 
         => .failed,
         else => .host_error,
     };
-    const detail = if (status == .unsupported and host.last_selector != null)
-        try allocator.print("{s} 0x{x:0>8}", .{ @errorName(err), host.last_selector.? })
-    else
-        @errorName(err);
+    const detail = switch (err) {
+        error.SignedReplayInsufficientBalance => "vm.executeTransaction replay would overdraw an account after rollback",
+        error.SignedReplayBalanceOverflow => "vm.executeTransaction replay would overflow an account balance after rollback",
+        else => if (status == .unsupported and host.last_selector != null)
+            try allocator.print("{s} 0x{x:0>8}", .{ @errorName(err), host.last_selector.? })
+        else
+            @errorName(err),
+    };
     return .{ .status = status, .phase = phase, .detail = .{ .message = detail } };
 }
 

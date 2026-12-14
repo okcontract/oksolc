@@ -308,14 +308,21 @@ even when the test returns normally. For older suites that only expose a
 use `FOUNDRY_LEGACY_ASSERTIONS=true`.
 
 Changes made by `vm.deal`, `vm.setNonce`, and `vm.setNonceUnsafe` survive a
-caught call revert. Each test and fuzz trial still starts from its prepared
-fixture.
+caught call revert. So do transfers, storage writes, and deployments from
+successful `vm.executeTransaction` calls. The enclosing call's own changes
+roll back, and each test and fuzz trial starts from its prepared fixture.
 
 `vm.executeTransaction` checks the signed nonce and gas limits, but charges
 no gas fees. The sender only needs to cover the transferred value. A rejected
 transaction leaves the nonce unchanged. If execution reverts or halts,
-the caller can catch `CheatcodeError(string)` and still sees the incremented
-sender nonce.
+the caller can catch `CheatcodeError(string)`. The sender's nonce increment
+and accepted EIP-7702 authorizations survive the revert.
+
+After a caught revert the runner reapplies signed balance changes to the
+caller's restored balances. If a debit would overdraw an account or a credit
+would overflow its balance, the test fails before any changes are replayed.
+Forge 1.10.1 clamps each balance independently in this case, which can create
+or destroy value.
 
 The runner discovers Solidity suites under the configured test directory
 (default `test/`) and runs unit tests, fuzz tests and invariant campaigns.

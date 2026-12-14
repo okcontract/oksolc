@@ -57,19 +57,22 @@ pub fn execute(
     var signed = try evm.tx_wire.decode(tx.allocator, data);
     defer signed.deinit();
     var block_hashes: [Context.block_hash_window]evm.BlockHash = undefined;
-    var staged: evm.transaction.TestState = .{ .world = try tx.world.copyAccounts(tx.allocator) };
+    var staged = try tx.world.copyAccounts(tx.allocator);
     defer staged.deinit();
-    var processor = evm.Processor.init(&staged.world, .{ .fork = tx.fork, .profile = tx.profile });
+    var processor = evm.Processor.init(&staged, .{ .fork = tx.fork, .profile = tx.profile });
     defer processor.deinit();
     const hashes = fixture.recentBlockHashes(&block_hashes);
     const execution = switch (try processor.executeTest(signed.decoded, &fixture.environment, hashes)) {
-        .invalid => |reason| return reject(allocator, output, &staged.world, signed.decoded, reason),
+        .invalid => |reason| return reject(allocator, output, &staged, signed.decoded, reason),
         .executed => |result| result,
     };
+    // On EVM failure only the sender nonce and accepted authorizations
+    // survive in the staged world.
+    const nested = &processor.context.?;
+    try writes.merge(tx, depth, nested);
     const message = switch (execution.status) {
         .success => {
-            try tx.replaceTestState(&staged);
-            for (processor.context.?.logs.items) |log| try tx.appendLog(log.address, log.topics[0..log.topic_count], log.data);
+            for (nested.logs.items) |log| try tx.appendLog(log.address, log.topics[0..log.topic_count], log.data);
             return codec.writeDynamic(allocator, output, execution.output);
         },
         .revert => try allocator.print("vm.executeTransaction: transaction reverted: 0x{x}", .{execution.output}),
@@ -78,17 +81,7 @@ pub fn execute(
     defer allocator.free(message);
     try codec.writeCheatcodeError(allocator, output, message);
 
-    // Forge keeps the pre-execution nonce and authorizations even when
-    // Solidity catches the error. The EVM writes were rolled back.
-    try writes.set(tx, depth, signed.decoded.sender, .nonce, signed.decoded.nonce + 1);
-    if (signed.decoded.kind == .authorization)
-        _ = try evm.authorization.apply(tx, fixture.environment.chain_id, signed.decoded.authorizations);
-    // The executor reverts the native frame on TestHostReverted. Keep
-    // these entries in its caller's journal so trial abort still undoes them.
-    if (depth != 0) {
-        const marks = tx.checkpoints.items;
-        marks[marks.len - 1].undo_len = tx.undo.items.len;
-    }
+    if (depth != 0) try tx.retainTestWrites();
     return error.TestHostReverted;
 }
 

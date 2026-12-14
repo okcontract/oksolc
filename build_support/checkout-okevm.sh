@@ -4,7 +4,7 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-revision=46b4ab6017bb681c65b568b0d0bc49521a6bc055606bbc963276711e3442ed3f
+revision=09ef6822bc3d4f999f3b2b94e25adfcd8d52d55b8a9cbd99bf1bf53530431956
 
 # Keep existing development checkouts untouched.
 if ! mkdir ../okevm; then

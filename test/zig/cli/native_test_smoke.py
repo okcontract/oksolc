@@ -404,13 +404,19 @@ contract PersistenceTest {
 def check_signed_transactions(compiler, project, env):
     write_project(project, '''
 interface Vm {
+    function computeCreateAddress(address, uint256) external pure returns (address);
+    function cool(address) external;
     function deal(address, uint256) external;
     function etch(address, bytes calldata) external;
     function executeTransaction(bytes calldata) external returns (bytes memory);
     function fee(uint256) external;
     function txGasPrice(uint256) external;
     function getNonce(address) external view returns (uint64);
+    function setNonceUnsafe(address, uint64) external;
     function load(address, bytes32) external view returns (bytes32);
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256) external returns (bool);
+    function store(address, bytes32, bytes32) external;
 }
 contract SignedTest {
     Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
@@ -422,6 +428,12 @@ contract SignedTest {
     bytes constant request = hex"f8628001830186a0940000000000000000000000000000000000002345808082f4f6a06fb79c0399752dd2247df5c4d98196823041bcff7d20d0fed52b14bcd0093706a03c422cfb91e0a65349e816ddb1a9ce0b1d7f7d1aa4d7ac2510649f1aa38ddcad";
     address constant target = address(0x2345);
     bytes constant revert42 = hex"6001600055602a60005260206000fd";
+    // From sender at nonce zero. The constructor stores 42 and deploys code returning 42.
+    bytes constant creation = hex"02f86c827a69800107830249f080809b602a600055600a6011600039600a6000f3602a60005260206000f3c080a019e81921e63a1a160f559686498b772b0fb31219e3839db9dce6d54a451b7658a01a74871d0cd7db79598632f509f461ecdfe391c05639a8b116638ebcd61176a7";
+    // The signed type-4 call to target delegates authority to 0x4567.
+    address constant authority = 0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF;
+    bytes constant authorized = hex"04f8c5827a69800107830249f09400000000000000000000000000000000000023458080c0f85ef85c827a699400000000000000000000000000000000000045678080a0c3c3b8c41ef0af161ebd85085e4473d91734faa0e4ee30338c93ec3c1bc42332a012dc9b82cea762cea4a90121c43dd0b9dfa2ccb4f107af863ac5f634b6602f5c80a059df2ea3a241c4eebfceea65ddf0c565c1bbd87aae7d05c67b6e522790a16de8a05a96b5186107d969a804478eb25df30368eff0c16470365bb175bce8fe88ed00";
+    uint256 parentValue;
 
     function setUp() external {
         vm.deal(payer, 1 ether);
@@ -454,6 +466,181 @@ contract SignedTest {
     function testEnclosingRevert() external {
         try this.testRevert() { revert(); } catch {}
         require(vm.getNonce(sender) == 1 && target.code.length == 0);
+    }
+    function payThenRevert() external {
+        parentValue = 7;
+        (bool sent,) = address(0xbeef).call{value: 10}("");
+        require(sent);
+        vm.executeTransaction(payment);
+        revert("parent");
+    }
+    function testSuccessfulTransactionSurvivesParentRevert() external {
+        try this.payThenRevert() { revert(); } catch Error(string memory reason) {
+            require(keccak256(bytes(reason)) == keccak256("parent"));
+        }
+        require(parentValue == 0 && vm.getNonce(payer) == 1);
+        require(payer.balance == 1 ether - 1 && address(0xbeef).balance == 1);
+    }
+    function fundAndPayThenRevert() external {
+        (bool sent,) = payer.call{value: 1}("");
+        require(sent);
+        vm.executeTransaction(payment);
+        revert("undo");
+    }
+    function testReplayRevertedFunding() external {
+        vm.deal(payer, 0);
+        try this.fundAndPayThenRevert() { revert(); } catch {}
+    }
+    function testReplayIndependentFunding() external {
+        vm.deal(payer, 1);
+        uint256 funds = address(this).balance;
+        try this.fundAndPayThenRevert() { revert(); } catch Error(string memory reason) {
+            require(keccak256(bytes(reason)) == keccak256("undo"));
+        }
+        require(address(this).balance == funds && vm.getNonce(payer) == 1);
+        require(payer.balance == 0 && address(0xbeef).balance == 1);
+    }
+    function executeThenRevert(bytes calldata envelope) external {
+        parentValue = 7;
+        vm.executeTransaction(envelope);
+        revert("parent");
+    }
+    function testStorageSurvivesParentRevert() external {
+        vm.store(target, 0, bytes32(uint256(5)));
+        vm.etch(target, hex"6000600055600960015500");
+        try this.executeThenRevert(request) { revert(); } catch {}
+        require(parentValue == 0 && vm.getNonce(sender) == 1);
+        require(vm.load(target, 0) == 0 && uint256(vm.load(target, bytes32(uint256(1)))) == 9);
+    }
+    function writeTwice() external {
+        vm.etch(target, hex"600160005500");
+        vm.executeTransaction(request);
+        vm.setNonceUnsafe(sender, 0);
+        vm.etch(target, hex"600260005500");
+        vm.executeTransaction(request);
+        revert();
+    }
+    function testOrderedWritesAndSnapshot() external {
+        uint256 id = vm.snapshotState();
+        try this.writeTwice() { revert(); } catch {}
+        require(target.code.length == 0 && uint256(vm.load(target, 0)) == 2);
+        require(vm.getNonce(sender) == 1);
+        require(vm.revertToState(id));
+        require(vm.getNonce(sender) == 0 && vm.load(target, 0) == 0);
+    }
+    function restoreExecuteAndRevert(uint256 id, bytes calldata envelope) external {
+        require(vm.revertToState(id));
+        vm.executeTransaction(envelope);
+        revert();
+    }
+    function testSignedNonceAfterSnapshotRollback() external {
+        uint256 id = vm.snapshotState();
+        vm.setNonceUnsafe(sender, 5);
+        try this.restoreExecuteAndRevert(id, request) { revert(); } catch {}
+        require(vm.getNonce(sender) == 6);
+    }
+    function testSignedPaymentAfterSnapshotRollback() external {
+        uint256 id = vm.snapshotState();
+        vm.deal(payer, 80);
+        vm.deal(address(0xbeef), 10);
+        try this.restoreExecuteAndRevert(id, payment) { revert(); } catch {}
+        require(payer.balance == 79 && address(0xbeef).balance == 11);
+    }
+    function testReplayMissingFunds() external {
+        uint256 id = vm.snapshotState();
+        vm.deal(payer, 0);
+        try this.restoreExecuteAndRevert(id, payment) {} catch {}
+    }
+    function testReplayRecipientFull() external {
+        uint256 id = vm.snapshotState();
+        vm.deal(address(0xbeef), type(uint256).max);
+        try this.restoreExecuteAndRevert(id, payment) {} catch {}
+    }
+    function testReplayExactLimits() external {
+        uint256 id = vm.snapshotState();
+        vm.deal(payer, 1);
+        vm.deal(address(0xbeef), type(uint256).max - 1);
+        try this.restoreExecuteAndRevert(id, payment) { revert(); } catch {}
+        require(payer.balance == 0 && address(0xbeef).balance == type(uint256).max);
+        require(vm.getNonce(payer) == 1);
+    }
+    function testAuthorizationAfterSnapshotRollback() external {
+        vm.etch(target, revert42);
+        uint256 id = vm.snapshotState();
+        vm.setNonceUnsafe(sender, 5);
+        vm.setNonceUnsafe(authority, 2);
+        try this.restoreExecuteAndRevert(id, authorized) { revert(); } catch {}
+        require(vm.getNonce(sender) == 6 && vm.getNonce(authority) == 3);
+    }
+    function dealAndPay(bool undo) external {
+        vm.deal(address(0xbeef), 20);
+        (bool sent,) = address(0xbeef).call{value: 10}("");
+        require(sent);
+        vm.executeTransaction(payment);
+        if (undo) revert();
+    }
+    function restoreAndCallChild(uint256 id, bool undo) external {
+        require(vm.revertToState(id));
+        try this.dealAndPay(undo) {} catch {}
+        revert();
+    }
+    function testNestedPaymentAfterSnapshotRollback(bool undo) external {
+        uint256 id = vm.snapshotState();
+        vm.setNonceUnsafe(payer, 7);
+        vm.deal(payer, 80);
+        vm.deal(address(0xbeef), 10);
+        try this.restoreAndCallChild(id, undo) { revert(); } catch {}
+        // The deal and signed credit persist. The ordinary transfer rolls back.
+        require(address(0xbeef).balance == 21 && payer.balance == 79 && vm.getNonce(payer) == 8);
+    }
+    function deploy(bool undo) external {
+        vm.executeTransaction(creation);
+        if (undo) revert();
+    }
+    function nestedCreate(bool undo) external {
+        try this.deploy(undo) {} catch {}
+        require(vm.getNonce(sender) == 1);
+        revert("parent");
+    }
+    function testNestedCreate(bool undo) external {
+        address created = vm.computeCreateAddress(sender, 0);
+        require(created.code.length == 0 && vm.getNonce(sender) == 0);
+        try this.nestedCreate(undo) { revert(); } catch Error(string memory reason) {
+            require(keccak256(bytes(reason)) == keccak256("parent"));
+        }
+        require(vm.getNonce(sender) == 1 && vm.getNonce(created) == 1);
+        require(keccak256(created.code) == keccak256(hex"602a60005260206000f3"));
+        require(uint256(vm.load(created, 0)) == 42);
+    }
+    function checkAuthorization(bytes memory code, string memory message) internal {
+        vm.etch(target, code);
+        try this.executeThenRevert(authorized) { revert(); } catch (bytes memory reason) {
+            require(keccak256(reason) == keccak256(abi.encodeWithSignature("CheatcodeError(string)", message)));
+        }
+        require(parentValue == 0 && vm.load(target, 0) == 0);
+        require(vm.getNonce(sender) == 1 && vm.getNonce(authority) == 1);
+        require(keccak256(authority.code) == keccak256(abi.encodePacked(hex"ef0100", address(0x4567))));
+    }
+    function testAuthorizationSurvivesReverts() external {
+        checkAuthorization(revert42, "vm.executeTransaction: transaction reverted: 0x000000000000000000000000000000000000000000000000000000000000002a");
+    }
+    function testAuthorizationSurvivesHalt() external {
+        checkAuthorization(hex"fe", "vm.executeTransaction: transaction halted: InvalidFEOpcode");
+    }
+    function accessCost(address account) internal view returns (uint256 cost) {
+        assembly {
+            let start := gas()
+            mstore(0, extcodesize(account))
+            cost := sub(start, gas())
+        }
+    }
+    function testTransactionWarmth() external {
+        require(address(0xbeef).code.length == 0);
+        vm.cool(address(0xbeef));
+        try this.executeThenRevert(payment) { revert(); } catch {}
+        // Address constants can add different instruction costs around EXTCODESIZE.
+        require(accessCost(payer) < 1000);
+        require(accessCost(address(0xbeef)) >= 2500);
     }
     function testValueOnly() external {
         vm.deal(payer, 1);
@@ -504,11 +691,24 @@ contract SignedTest {
         'testCaughtHalt()': 'passed', 'testCaughtRevert()': 'passed',
         'testEnclosingRevert()': 'passed', 'testSuccess()': 'passed',
         'testValueOnly()': 'passed', 'testInsufficientValue()': 'passed',
+        'testReplayRevertedFunding()': 'failed', 'testReplayIndependentFunding()': 'passed',
         'testFeeEnvironment()': 'passed', 'testZeroPriceOverride()': 'passed',
         'testRejectReplay()': 'passed',
+        'testSuccessfulTransactionSurvivesParentRevert()': 'passed',
+        'testStorageSurvivesParentRevert()': 'passed', 'testNestedCreate(bool)': 'passed',
+        'testOrderedWritesAndSnapshot()': 'passed', 'testTransactionWarmth()': 'passed',
+        'testSignedNonceAfterSnapshotRollback()': 'passed', 'testSignedPaymentAfterSnapshotRollback()': 'passed',
+        'testReplayMissingFunds()': 'failed', 'testReplayRecipientFull()': 'failed', 'testReplayExactLimits()': 'passed',
+        'testAuthorizationAfterSnapshotRollback()': 'passed', 'testNestedPaymentAfterSnapshotRollback(bool)': 'passed',
+        'testAuthorizationSurvivesReverts()': 'passed', 'testAuthorizationSurvivesHalt()': 'passed',
     }
     for mode in ('--isolate', '--no-isolate'):
-        rows = expect_outcomes(run(compiler, project, env, mode), expected)
+        rows = expect_outcomes(run(compiler, project, env, mode, '--fuzz-runs', '8'), expected)
+        assert rows['testNestedCreate(bool)']['fuzz']['runs'] == 8, rows
+        assert rows['testNestedPaymentAfterSnapshotRollback(bool)']['fuzz']['runs'] == 8, rows
+        for name in ('testReplayMissingFunds()', 'testReplayRevertedFunding()'):
+            assert 'would overdraw' in rows[name]['detail'], rows
+        assert 'would overflow' in rows['testReplayRecipientFull()']['detail'], rows
         assert rows['testHalt()']['detail'] == 'vm.executeTransaction: transaction halted: InvalidFEOpcode', rows
         assert rows['testRevert()']['detail'] == f'vm.executeTransaction: transaction reverted: 0x{42:064x}', rows
     for name in ('testHalt', 'testRevert'):

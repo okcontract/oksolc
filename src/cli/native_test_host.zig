@@ -176,7 +176,7 @@ pub const Host = struct {
         self.clearRevert();
         self.expected_events.reset();
         self.expected_calls.reset(self.allocator);
-        self.writes.reset();
+        self.writes.reset(self.allocator);
         self.last_call_gas = null;
         self.last_frame_gas = null;
         self.recorded_logs = null;
