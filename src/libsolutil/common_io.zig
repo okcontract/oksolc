@@ -24,9 +24,7 @@ pub fn formatBytesAlloc(
     try output.append(allocator, '[');
     for (bytes, 0..) |byte, index| {
         if (index != 0) try output.append(allocator, ',');
-        const formatted = try allocator.print("{x}", .{byte});
-        defer allocator.free(formatted);
-        try output.appendSlice(allocator, formatted);
+        try output.print(allocator, "{x}", .{byte});
     }
     try output.append(allocator, ']');
     return output.toOwnedSlice(allocator);
@@ -334,8 +332,17 @@ test "toString owns its result" {
     const result = try toStringAlloc(std.testing.allocator, @as(u32, 42));
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("42", result);
+}
 
-    const bytes = try formatBytesAlloc(std.testing.allocator, &.{ 0, 10, 255 });
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings("[0,a,ff]", bytes);
+test "byte formatting owns only the output and rolls back on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const bytes = try formatBytesAlloc(allocator, &.{ 0, 10, 255 });
+            defer allocator.free(bytes);
+            try std.testing.expectEqualStrings("[0,a,ff]", bytes);
+            const empty = try formatBytesAlloc(allocator, &.{});
+            defer allocator.free(empty);
+            try std.testing.expectEqualStrings("[]", empty);
+        }
+    }.run, .{});
 }
