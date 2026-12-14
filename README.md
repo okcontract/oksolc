@@ -438,6 +438,26 @@ cache-max-bytes = "16GiB"
 cache-busy-timeout-ms = 250
 ```
 
+### Source history in compiler sessions
+
+Compiler sessions remember removed Solidity source names so that restoring
+a file can recover its internal source ID. By default, a session retains up
+to 256 inactive names totaling at most 256 KiB. These limits apply to the
+history only. Projects with more active sources still compile.
+
+Before parsing, the compiler checks which known names are absent from the
+Standard JSON source list. If either limit would be exceeded, it rebuilds
+the frontend with dense IDs. A failed or incomplete revision leaves the
+previous frontend intact. Imports discovered through callbacks count as
+absent during this check, so large callback-based projects may rebuild
+more often.
+
+Zig callers can set `CompilerSession.Options.source_history_limits` with
+`max_entries` and `max_bytes`. Internal source IDs and node references are
+valid within one `session.statistics().frontend.source_id_epoch`. Look up
+IDs again when this value changes. Standard JSON output IDs still follow
+the current compilation's source order.
+
 ### Yul name lifetimes
 
 Standard JSON compilation releases temporary Yul names after each request.

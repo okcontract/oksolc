@@ -17,6 +17,7 @@ const SourceGraphModule = @import("source_graph.zig");
 const SyntaxRevisionModule = @import("syntax_revision.zig");
 const SemanticRevisionModule = @import("semantic_revision.zig");
 const SemanticFingerprint = @import("semantic_fingerprint.zig");
+const CacheLimits = @import("artifact_store.zig").CacheLimits;
 
 pub const SourceId = SourceRegistryModule.SourceId;
 pub const SourceRegistry = SourceRegistryModule.SourceRegistry;
@@ -32,8 +33,10 @@ pub const FrontendFingerprint = PhaseKey.FrontendFingerprint;
 
 pub const Statistics = struct {
     revision: u64 = 0,
+    source_id_epoch: u64 = 0,
     active_sources: usize = 0,
     known_sources: usize = 0,
+    known_name_bytes: usize = 0,
     graph_nodes: usize = 0,
     graph_edges: usize = 0,
     dirty_sources: usize = 0,
@@ -49,7 +52,11 @@ pub const Statistics = struct {
 };
 
 pub const FrontendRevisionState = struct {
+    pub const default_source_history_limits: CacheLimits = .{ .max_entries = 256, .max_bytes = 256 * 1024 };
+
     allocator: std.mem.Allocator,
+    source_history_limits: CacheLimits = default_source_history_limits,
+    source_id_epoch: u64 = 0,
     mutex: std.Io.Mutex = .init,
     statistics_mutex: std.Io.Mutex = .init,
     statistics_value: Statistics = .{},
@@ -64,7 +71,22 @@ pub const FrontendRevisionState = struct {
     frontend_fingerprint: ?FrontendFingerprint = null,
 
     pub fn init(allocator: std.mem.Allocator) FrontendRevisionState {
-        return .{ .allocator = allocator, .registry = SourceRegistry.init(allocator) };
+        return initWithLimits(allocator, default_source_history_limits);
+    }
+
+    pub fn initWithLimits(allocator: std.mem.Allocator, limits: CacheLimits) FrontendRevisionState {
+        return .{ .allocator = allocator, .registry = SourceRegistry.init(allocator), .source_history_limits = limits };
+    }
+
+    // All structures indexed by SourceId move together. Locks, session policy
+    // and published statistics stay in place throughout the transaction.
+    fn swapRetained(self: *FrontendRevisionState, other: *FrontendRevisionState) void {
+        inline for (.{
+            "registry",     "graph",               "dirty",                "spare_dirty", "syntax", "semantic",
+            "fingerprints", "current_request_key", "frontend_fingerprint",
+        }) |field| {
+            std.mem.swap(@TypeOf(@field(self, field)), &@field(self, field), &@field(other, field));
+        }
     }
 
     /// No revision may remain active when the state is destroyed.
@@ -127,8 +149,10 @@ pub const FrontendRevisionState = struct {
     fn publishStatistics(self: *FrontendRevisionState) void {
         const value: Statistics = .{
             .revision = self.registry.currentRevision(),
+            .source_id_epoch = self.source_id_epoch,
             .active_sources = self.registry.count(),
             .known_sources = self.registry.knownCount(),
+            .known_name_bytes = self.registry.known_name_bytes,
             .graph_nodes = if (self.graph) |*graph| graph.storageNodeCount() else 0,
             .graph_edges = if (self.graph) |*graph| graph.edgeCount() else 0,
             .dirty_sources = if (self.dirty) |*dirty| dirty.count() else 0,
@@ -174,6 +198,7 @@ pub const FrontendRevisionState = struct {
         self.statistics_value = value;
     }
 
+    /// Source IDs are stable within the published source_id_epoch.
     /// Live-state queries acquire the revision mutex and are not reentrant from
     /// a callback in the same session. Callback code should use `statistics()`.
     pub fn sourceId(self: *FrontendRevisionState, name: []const u8) ?SourceId {
@@ -210,6 +235,7 @@ pub const FrontendRevisionState = struct {
     pub const Revision = struct {
         state: *FrontendRevisionState,
         request_key: ?ArtifactKey,
+        retired: ?FrontendRevisionState = null,
         candidate_graph: ?SourceGraph = null,
         candidate_dirty: ?DirtySourceSet = null,
         candidate_frontend_fingerprint: ?FrontendFingerprint = null,
@@ -222,6 +248,34 @@ pub const FrontendRevisionState = struct {
         pub fn registry(self: *Revision) *SourceRegistry {
             std.debug.assert(!self.closed);
             return &self.state.registry;
+        }
+
+        /// Called before registering any inputs. The distinct declared sources
+        /// are guaranteed to be active on commit. Imports discovered later can
+        /// only reduce the number of previously known names left inactive.
+        pub fn prepareSourceNames(self: *Revision, declared: []const []const u8) !void {
+            const current = self.registry();
+            std.debug.assert(self.retired == null and current.count() == 0);
+            const limits = self.state.source_history_limits;
+            var entries = current.knownCount();
+            var bytes = current.known_name_bytes;
+            if (entries <= limits.max_entries and bytes <= limits.max_bytes) return;
+            for (declared) |name| {
+                if (current.knownIdForName(name) == null) continue;
+                entries -= 1;
+                bytes -= name.len;
+            }
+            if (entries <= limits.max_entries and bytes <= limits.max_bytes) return;
+
+            // Start with dense IDs before allocating syntax or semantic tables.
+            // Keep the old revision available until the new one can commit.
+            var replacement = FrontendRevisionState.init(self.state.allocator);
+            errdefer replacement.deinit();
+            replacement.registry.revision = current.revision;
+            _ = try replacement.registry.beginRevision();
+            current.abortRevision();
+            self.retired = replacement;
+            self.state.swapRetained(&self.retired.?);
         }
 
         pub fn previousSyntax(
@@ -441,6 +495,11 @@ pub const FrontendRevisionState = struct {
                 self.state.syntax = syntax;
                 self.candidate_syntax = null;
             }
+            if (self.retired) |*previous| {
+                previous.deinit();
+                self.retired = null;
+                self.state.source_id_epoch += 1;
+            }
             self.state.publishStatistics();
             self.closed = true;
             self.state.unlock();
@@ -466,6 +525,11 @@ pub const FrontendRevisionState = struct {
             if (self.candidate_fingerprints) |*fingerprints| fingerprints.deinit();
             self.candidate_fingerprints = null;
             self.state.registry.abortRevision();
+            if (self.retired) |*previous| {
+                self.state.swapRetained(previous);
+                previous.deinit();
+                self.retired = null;
+            }
             self.closed = true;
             self.state.unlock();
         }
@@ -518,6 +582,43 @@ test "frontend revisions commit registry graph and dirty state together" {
     try std.testing.expectEqual(@as(usize, 2), statistics.active_sources);
     try std.testing.expectEqual(@as(usize, 3), statistics.known_sources);
     try std.testing.expectEqual(@as(usize, 2), statistics.graph_nodes);
+}
+
+test "source history rollback restores a finished graph and its epoch" {
+    var state = FrontendRevisionState.initWithLimits(std.testing.allocator, .{ .max_entries = 0 });
+    defer state.deinit();
+    var first = try state.beginRevision(null);
+    defer first.abort();
+    const a = (try first.registry().upsert("A.sol", "a")).id;
+    const b = (try first.registry().upsert("B.sol", "b")).id;
+    _ = try first.finish(&.{.{ .importer = b, .imported = a }}, testFingerprint(1), &.{});
+    first.commitCompleted();
+    const before = state.statistics();
+
+    var failed = try state.beginRevision(null);
+    defer failed.abort();
+    try failed.prepareSourceNames(&.{"C.sol"});
+    try std.testing.expectEqual(0, failed.registry().knownCount());
+    _ = try failed.registry().upsert("C.sol", "c");
+    _ = try failed.finish(&.{}, testFingerprint(2), &.{});
+    try std.testing.expectEqualDeep(before, state.statistics());
+    failed.abort();
+    try std.testing.expectEqualDeep(before, state.statistics());
+    try std.testing.expectEqualSlices(SourceId, &.{a}, state.graph.?.imports(b));
+    try std.testing.expectEqual(b, state.sourceId("B.sol").?);
+    try std.testing.expect(state.sourceId("C.sol") == null);
+
+    // A zero history budget still permits a fully active working set.
+    var same = try state.beginRevision(null);
+    defer same.abort();
+    try same.prepareSourceNames(&.{ "B.sol", "A.sol" });
+    try std.testing.expectEqual(2, same.registry().knownCount());
+    try std.testing.expectEqual(b, (try same.registry().upsert("B.sol", "b")).id);
+    try std.testing.expectEqual(a, (try same.registry().upsert("A.sol", "a")).id);
+    _ = try same.finish(&.{.{ .importer = b, .imported = a }}, testFingerprint(1), &.{});
+    same.commitCompleted();
+    try std.testing.expectEqual(0, state.statistics().source_id_epoch);
+    try std.testing.expectEqual(0, state.statistics().dirty_sources);
 }
 
 test "failed frontend revision restores the preceding graph and ID assignment" {

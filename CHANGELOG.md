@@ -17,6 +17,8 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Bound historical source names in long-lived compiler sessions. A fresh
+  frontend replaces the previous one when the history budget is exceeded.
 - Release temporary Yul identifiers after each Standard JSON request.
   Cached inline assembly keeps its identifiers with the Solidity syntax tree.
 - Strip debug information from release builds of `oksolc` and `libsolc` by

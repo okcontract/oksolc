@@ -81,6 +81,8 @@ const RevisionCandidate = struct {
 pub const SourceRegistry = struct {
     allocator: std.mem.Allocator,
     records: std.ArrayList(SourceRecord) = .empty,
+    /// Sum of the canonical name lengths in committed records, including tombstones.
+    known_name_bytes: usize = 0,
     ids_by_name: std.StringHashMapUnmanaged(SourceId) = .empty,
     active_ids: std.ArrayList(SourceId) = .empty,
     parse_order: std.ArrayList(SourceId) = .empty,
@@ -192,6 +194,7 @@ pub const SourceRegistry = struct {
             if (pending.is_new) {
                 std.debug.assert(entry.id.index() == self.records.items.len);
                 self.records.appendAssumeCapacity(entry);
+                self.known_name_bytes += entry.name.len;
                 self.ids_by_name.putAssumeCapacityNoClobber(entry.name, entry.id);
                 pending.is_new = false;
             } else {

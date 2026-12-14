@@ -421,6 +421,7 @@ pub fn compileSolidityStandardJsonAlloc(
         if (!result.found_existing) result.value_ptr.* = loaded.content;
     }
 
+    try revision.prepareSourceNames(sources.keys());
     const source_registry = revision.registry();
     var reporter = Diagnostics.ErrorReporter.init(allocator);
     defer reporter.deinit();

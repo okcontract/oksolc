@@ -51,6 +51,8 @@ pub const SessionStatistics = struct {
 /// different session remain supported.
 pub const CompilerSession = struct {
     pub const Options = struct {
+        source_history_limits: ArtifactStoreModule.CacheLimits =
+            FrontendRevisionState.default_source_history_limits,
         response_cache_limits: ArtifactStoreModule.CacheLimits =
             ArtifactStoreModule.default_memory_limits,
         optimizer_cache_limits: ArtifactStoreModule.CacheLimits =
@@ -120,7 +122,7 @@ pub const CompilerSession = struct {
                 compiler_fingerprint,
                 options.backend_cache_limits,
             ),
-            .frontend_state = FrontendRevisionState.init(allocator),
+            .frontend_state = FrontendRevisionState.initWithLimits(allocator, options.source_history_limits),
         };
     }
 
@@ -163,7 +165,7 @@ pub const CompilerSession = struct {
                 backing_store,
                 options.backend_cache_limits,
             ),
-            .frontend_state = FrontendRevisionState.init(allocator),
+            .frontend_state = FrontendRevisionState.initWithLimits(allocator, options.source_history_limits),
             .backing_store = backing_store,
         };
     }
@@ -663,6 +665,81 @@ test "compiler session keeps source IDs stable across real Solidity revisions" {
     try std.testing.expect(session.frontend_state.isDirty(a));
     try std.testing.expect(session.frontend_state.isDirty(dep));
     try std.testing.expect(session.frontend_state.isDirty(z));
+}
+
+test "compiler session bounds source history before allocating dense syntax" {
+    const allocator = std.testing.allocator;
+    var session = CompilerSession.initWithOptions(allocator, .{
+        .source_history_limits = .{ .max_entries = 2 },
+    });
+    defer session.deinit();
+    var oracle: Libsolc.Dispatcher = .{};
+    const prefix =
+        \\{"language":"Solidity","sources":{"Base.sol":{"content":"contract Base {}"},"
+    ;
+    const suffix =
+        \\":{"content":"import \"Base.sol\"; contract Derived is Base {}"}},"settings":{"outputSelection":{"*":{"*":["abi"],"":["ast"]}}}}
+    ;
+    // The fourth revision retires three names. Revisiting a cached request
+    // must still advance the frontend and restore its original output IDs.
+    const files = [_][]const u8{ "A.sol", "B.sol", "C.sol", "D.sol", "A.sol" };
+    for (files, 0..) |file, index| {
+        const input = try std.mem.concat(allocator, u8, &.{ prefix, file, suffix });
+        defer allocator.free(input);
+        var expected = try oracle.compiler().compile(allocator, .{ .input = input });
+        defer expected.deinit();
+        var actual = try session.compile(allocator, .{ .input = input });
+        defer actual.deinit();
+        try common.standard_json.compareExact(expected.bytes, actual.bytes);
+        const stats = session.statistics().frontend;
+        try std.testing.expectEqual(index + 1, stats.revision);
+        try std.testing.expectEqual(2, stats.active_sources);
+        try std.testing.expectEqual(2 + index % 3, stats.known_sources);
+        try std.testing.expectEqual(stats.known_sources, session.frontend_state.syntax.?.sources.len);
+        try std.testing.expectEqual(index / 3, stats.source_id_epoch);
+        try std.testing.expectEqual(1, stats.graph_edges);
+        if (index == 3) {
+            try std.testing.expectEqual(0, stats.reused_syntax_sources);
+            try std.testing.expectEqual(0, stats.semantic_overlay_depth);
+            try std.testing.expect(session.frontend_state.sourceId("A.sol") == null);
+        }
+    }
+}
+
+test "source history byte limit preserves the last committed frontend on failure" {
+    const first =
+        \\{"language":"Solidity","sources":{"Original.sol":{"content":"contract Original {}"}},"settings":{"stopAfter":"parsing"}}
+    ;
+    const next =
+        \\{"language":"Solidity","sources":{"New.sol":{"content":"contract New {}"}},"settings":{"stopAfter":"parsing"}}
+    ;
+    const allocator = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var session = CompilerSession.initWithOptions(failing.allocator(), .{
+        .source_history_limits = .{ .max_bytes = 8 },
+    });
+    defer session.deinit();
+    var original = try session.compile(allocator, .{ .input = first });
+    defer original.deinit();
+    const before = session.statistics().frontend;
+    try std.testing.expectEqual("Original.sol".len, before.known_name_bytes);
+    const id = session.frontend_state.sourceId("Original.sol").?;
+    const syntax = session.frontend_state.syntax.?.get(id).?;
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, session.compile(allocator, .{ .input = next }));
+    try std.testing.expectEqualDeep(before, session.statistics().frontend);
+    try std.testing.expectEqual(id, session.frontend_state.sourceId("Original.sol").?);
+    try std.testing.expectEqual(syntax, session.frontend_state.syntax.?.get(id).?);
+    failing.fail_index = std.math.maxInt(usize);
+    var retry = try session.compile(allocator, .{ .input = next });
+    defer retry.deinit();
+    const after = session.statistics().frontend;
+    try std.testing.expectEqual(2, after.revision);
+    try std.testing.expectEqual(1, after.source_id_epoch);
+    try std.testing.expectEqual(1, after.known_sources);
+    try std.testing.expectEqual("New.sol".len, after.known_name_bytes);
+    try std.testing.expect(session.frontend_state.sourceId("Original.sol") == null);
 }
 
 test "compiler session dirties unchanged sources after frontend settings change" {
