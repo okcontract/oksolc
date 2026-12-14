@@ -11,8 +11,9 @@ The default Solidity compatibility target remains `0.8.39`.
   profiles and supports test filters, JSON reports and rerunning failures.
 - Fork RPC state at a pinned block with account and storage proofs by default.
   Use `--trust-fork-rpc` when a trusted endpoint does not serve proofs.
-- Build the runner automatically with a sibling `../okevm` checkout. Use
-  `-Dokevm=true` to require the engine or `-Dokevm=false` to omit it.
+- Debug builds discover a sibling `../okevm` checkout automatically. Release
+  builds omit the runner by default. Run `sh build_support/checkout-okevm.sh`
+  to fetch the pinned engine and build with `-Dokevm=true` to include it.
 
 ### Changed
 

@@ -34,7 +34,8 @@ pub fn build(b: *std.Build) !void {
         "browser",
         "Include the web browser (requires Bun and TypeScript)",
     ) orelse false;
-    const okevm_enabled = b.option(bool, "okevm", "Include okevm for native Solidity tests") orelse detect: {
+    const okevm_enabled = b.option(bool, "okevm", "Include okevm for native Solidity tests (auto-detected in Debug, off in release builds)") orelse detect: {
+        if (optimize != .debug) break :detect false;
         const manifest = package.dependencies.okevm.path ++ "/build.zig.zon";
         const path = try b.root.join(b.allocator, manifest);
         path.root_dir.handle.access(b.graph.io, path.sub_path, .{}) catch |err| switch (err) {

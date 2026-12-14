@@ -149,19 +149,26 @@ The first Zig build downloads the dependencies declared in `build.zig.zon`.
 
 ## Build and install
 
-Build the CLI, shared library, and C header:
+Release builds default to the compiler alone, regardless of the contents
+of `../okevm`. Build the CLI, shared library, and C header with
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build install -Dokevm=false -Doptimize=ReleaseFast
 ```
 
-The executable is at `zig-out/bin/oksolc`; the library and header are in
-`zig-out/lib` and `zig-out/include`. Add `zig-out/bin` to your `PATH` or install
-to a different prefix:
+To include `oksolc test` in a release, start in a fresh oksolc checkout
+with no existing `../okevm` directory. Use Git with SHA-256 support to
+fetch the exact engine revision tested by CI. The checkout script refuses
+to overwrite an existing directory.
 
 ```sh
-zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
+sh build_support/checkout-okevm.sh &&
+  zig build install -Dokevm=true -Doptimize=ReleaseFast
 ```
+
+The executable is at `zig-out/bin/oksolc`. The library and header are in
+`zig-out/lib` and `zig-out/include`. Add `zig-out/bin` to your `PATH` or append
+`--prefix "$HOME/.local"` to either build command.
 
 For development, omit `-Doptimize` for Debug mode, or use
 `-Doptimize=ReleaseSafe` for an optimized build with runtime safety checks. To
@@ -191,9 +198,9 @@ Use `-Dstrip=false` to keep symbols for debugging. For distribution, select a
 target and keep stripping enabled.
 
 ```sh
-zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast -Dstrip=true \
+zig build -Dtarget=aarch64-macos -Dokevm=false -Doptimize=ReleaseFast -Dstrip=true \
   --prefix build/macos-arm64
-zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dstrip=true \
+zig build -Dtarget=x86_64-linux-gnu -Dokevm=false -Doptimize=ReleaseFast -Dstrip=true \
   --prefix build/linux-amd64
 ```
 
@@ -258,14 +265,13 @@ jobs = 4
 
 ## Run Solidity tests
 
-The CLI includes `oksolc test` when it finds [okevm](https://github.com/okcontract/okevm)
-at `../okevm`. Use `-Dokevm=true` to require the engine or `-Dokevm=false` for a
-compiler-only build. From the oksolc checkout, clone the engine once and build
-the CLI.
+Follow [Build and install](#build-and-install) to fetch the pinned engine.
+Debug builds automatically use a sibling [okevm](https://github.com/okcontract/okevm)
+checkout at `../okevm`. Use `-Dokevm=false` to omit it or `-Dokevm=true`
+to require it in any build. To rebuild only the CLI and run a project, use
 
 ```sh
-git clone https://github.com/okcontract/okevm ../okevm
-zig build build-cli -Dokevm=true -Doptimize=fast
+zig build build-cli -Dokevm=true -Doptimize=ReleaseFast
 ./zig-out/bin/oksolc test --base-path /path/to/solidity-project
 ```
 
@@ -315,8 +321,8 @@ before contacting the provider and leaves the failure history intact.
 Run `oksolc test` to start a new run with proof verification.
 The `oksolc test --fork` option selects EVM execution rules.
 
-Run `zig build native-test-smoke -Doptimize=fast` to check the runner. To test
-both RPC modes locally with Anvil, run
+Run `zig build native-test-smoke -Dokevm=true -Doptimize=ReleaseFast` to
+check the runner. To test both RPC modes locally with Anvil, run
 `zig build test-forks -Doksolc-bin=/absolute/path/to/oksolc` from the engine
 checkout.
 

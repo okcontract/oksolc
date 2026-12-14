@@ -41,13 +41,8 @@ jobs:
           persist-credentials: false
 
       - name: Check out the pinned SHA-256 engine
-        env:
-          OKEVM_REV: 31425364479817381b14bd6a438c1e7d2f723c692bd253d846ec88ba5348a79e
-        run: |
-          git init --quiet --object-format=sha256 okevm
-          git -C okevm fetch --no-tags --depth=1 https://github.com/okcontract/okevm.git "$OKEVM_REV"
-          git -C okevm -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
-          test "$(git -C okevm rev-parse HEAD)" = "$OKEVM_REV"
+        working-directory: oksolc
+        run: sh build_support/checkout-okevm.sh
 
       - name: Read the compiler toolchain version
         id: toolchain
