@@ -638,6 +638,17 @@ contract Suite {
     source.unlink()
     empty = run(compiler, project, env, '--rerun-failed')
     assert empty.returncode == 1 and json.loads(empty.stdout)['unresolved'] == missing, empty
+    history = failure_history(project, env)
+    saved = history.read_bytes()
+    source.parent.rmdir()
+    removed = run(compiler, project, env, '--rerun-failed')
+    report = json.loads(removed.stdout)
+    assert removed.returncode == 1 and not report['passed'] and not report['compile_errors'], removed
+    assert report['unresolved'] == missing and not report['tests'], removed
+    ordinary = run(compiler, project, env)
+    assert ordinary.returncode == 1 and 'Cannot open test directory' in ordinary.stderr, ordinary
+    assert history.read_bytes() == saved
+    source.parent.mkdir()
     source.write_text(original.replace('revert();', ''))
     expect_outcomes(run(compiler, project, env, '--rerun-failed'), {'testB()': 'passed'})
     expect_outcomes(run(compiler, project, env, '--rerun-failed'), {})

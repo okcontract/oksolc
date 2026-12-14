@@ -761,6 +761,7 @@ fn nativeTestCommand(
         try ProjectSources.validatePath(test_dir);
         const root = try std.Io.Dir.path.resolveAlloc(scratch, &.{ project.project_root, test_dir });
         var directory = loader.openCanonicalDirectory(root, true) catch |err| {
+            if (err == error.FileNotFound and previous != null) break :paths &.{};
             return try terminal.fail(init.io, "Cannot open test directory {f} [{s}]", .{ terminal.text(root), @errorName(err) });
         };
         defer directory.close(init.io);
