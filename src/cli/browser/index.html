@@ -30,7 +30,7 @@ SPDX-License-Identifier: GPL-3.0
       <button id="diagnostics-summary" class="summary-button" data-kind="diagnostic" hidden></button>
     </div>
     <div class="session-picker"><span class="live-dot" aria-hidden="true"></span><label class="sr-only" for="compilation">Compilation</label><select id="compilation"></select><button id="older" class="quiet" hidden>Older</button></div>
-    <a id="download-output" class="button subtle" download="output.json">Export output <span aria-hidden="true">↗</span></a>
+    <button id="download-output" class="button subtle" hidden>Export output <span aria-hidden="true">↗</span></button>
   </header>
 
   <div class="workspace">
@@ -60,7 +60,7 @@ SPDX-License-Identifier: GPL-3.0
         </div>
       </div>
       <div id="content" class="document-content"></div>
-      <footer class="document-footer"><div class="source-position"><button id="line-position" popovertarget="line-jump" aria-label="Go to line" hidden></button><span id="position">Ready</span></div><div><a id="download-request" download="request.json">Request JSON</a><span class="dot-separator">·</span><span id="timestamp"></span></div></footer>
+      <footer class="document-footer"><div class="source-position"><button id="line-position" popovertarget="line-jump" aria-label="Go to line" hidden></button><span id="position">Ready</span></div><div hidden><button id="download-request">Request JSON</button><span class="dot-separator">·</span><span id="timestamp"></span></div></footer>
     </main>
 
     <aside class="inspector" aria-label="Source details">

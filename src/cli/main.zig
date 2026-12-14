@@ -1014,7 +1014,7 @@ fn browseCommand(init: std.process.Init, iterator: *std.process.Args.Iterator, g
     };
     defer result.deinit();
     if (result.args.help != 0) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, "usage: oksolc browse [--request FILE | SOURCE...] [--database FILE] [--port 8080]\n\nCompile sources, import output with --request and --import-output, or reopen saved snapshots.\nDefaults to .oksolc/browser.sqlite in the nearest project root (oksolc.toml or .git).\nThe server binds only to 127.0.0.1. Browser compilation requests source ASTs for navigation.\n\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, "usage: oksolc browse [--request FILE | SOURCE...] [--database FILE] [--port 8080]\n\nCompile sources, import output with --request and --import-output, or reopen saved snapshots.\nDefaults to .oksolc/browser.sqlite in the nearest project root (oksolc.toml or .git).\nThe server binds only to 127.0.0.1. Open the private link printed at startup.\nBrowser compilation requests source ASTs for navigation.\n\n");
         return clap.helpToFile(init.io, .stdout(), clap.Help, &browse_params, .{});
     }
     const solc_version = try selectSolcVersion(init.io, result.args.@"solc-version", global_solc_version);
@@ -3470,7 +3470,7 @@ fn writeServeHelp(io: std.Io) !void {
         "usage: oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... " ++
             "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]\n\n" ++
             "Watch source-path in oksolc.toml (default: src), compiling roots and used imports.\n" ++
-            "Emit Standard JSON per line; --browse publishes live SQL snapshots at localhost:8080.\n" ++
+            "Emit Standard JSON per line. Use --browse for a private link to live snapshots on 127.0.0.1 (default port 8080).\n" ++
             "--stdio selects Content-Length framed requests instead.\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &serve_params, .{});

@@ -374,9 +374,19 @@ Build with `-Dbrowser=true` to include the web browser, which updates as you edi
 oksolc serve --browse
 ```
 
-Open `http://127.0.0.1:8080`. The browser provides source navigation, search,
-definition links, references, diagnostics, ABI, bytecode, and other compiler
-artifacts. Use `--port` to choose another port.
+Open the **private link** printed at startup. Both `serve --browse` and
+`browse` listen on `127.0.0.1:8080` by default. Use `--port` to choose another
+port. Each launch generates a new token. Anyone with the link and access
+to that loopback port can read the workspace and stored snapshots while
+the server is running. Keep the link and terminal logs private.
+
+The page removes the token from the address bar and keeps it in the tab's
+session storage for reloads. Open the newly printed link after restarting
+the server. API clients must send `Authorization: Bearer <token>` on every
+`/api/` request, using the value after `#token=` in the startup link.
+
+The browser provides source navigation, search, definition links,
+references, diagnostics, ABI, bytecode, and other compiler artifacts.
 
 By default, `serve` watches Solidity files in `src/` and their imported
 dependencies. It reads `remappings.txt` and recompiles when sources, used

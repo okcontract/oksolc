@@ -31,24 +31,39 @@ export async function browserAssets(page) {
   }
 }
 
+export async function browserSession(service, port, waitForWatching = false) {
+  let log = '';
+  service.stderr.on('data', (data) => { log += data; });
+  service.stdout.resume();
+  const url = `http://127.0.0.1:${port}`;
+  for (let attempt = 0; ; attempt++) {
+    const token = log.match(/oksolc browser: http:\/\/127\.0\.0\.1:(\d+)\/#token=([0-9a-f]{64})\n/);
+    if (token) {
+      assert.equal(Number(token[1]), port);
+      const link = url + '/#token=' + token[2];
+      const api = (route) => fetch(url + '/api/' + route, {
+        headers: { Authorization: 'Bearer ' + token[2] }, redirect: 'error',
+      });
+      try {
+        const response = await api('status');
+        if (response.ok && (!waitForWatching || (await response.json()).phase === 'watching')) return { url, link, api };
+      } catch {}
+    }
+    assert.ok(attempt < 600 && service.exitCode === null, log.replace(/#token=\S+/g, '#token=[redacted]'));
+    await Bun.sleep(50);
+  }
+}
+
 export async function startArchive(binary) {
   const socket = net.createServer();
   socket.listen(0, '127.0.0.1'); await once(socket, 'listening');
   const port = socket.address().port;
   await new Promise((resolve) => socket.close(resolve));
   const service = spawn(binary, ['browse', '--no-cache', '--database', ':memory:', '--request', fileURLToPath(new URL('./browser-ui.json', import.meta.url)), '--port', String(port)]);
-  let log = '';
-  service.stderr.on('data', (data) => { log += data; }); service.stdout.resume();
   const close = async () => {
     if (service.exitCode === null && service.signalCode === null) { service.kill('SIGTERM'); await once(service, 'exit'); }
   };
-  const url = `http://127.0.0.1:${port}`;
   try {
-    for (let attempt = 0; ; attempt++) {
-      try { if ((await fetch(url + '/api/status')).ok) break; } catch {}
-      assert.ok(attempt < 600 && service.exitCode === null, log);
-      await Bun.sleep(50);
-    }
-    return { url, close };
+    return { ...await browserSession(service, port), close };
   } catch (error) { await close(); throw error; }
 }

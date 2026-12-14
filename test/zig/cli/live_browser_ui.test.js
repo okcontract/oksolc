@@ -9,7 +9,7 @@ import { join, resolve, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
-import { browserTest, browserOptions, browserAssets } from './browser-test.js';
+import { browserTest, browserOptions, browserAssets, browserSession } from './browser-test.js';
 
 browserTest('live compilation, source refresh, progress, history and recovery', async () => {
   const { binary, chromium, chrome, screenshots } = await browserOptions('live_browser_ui_smoke');
@@ -25,17 +25,9 @@ browserTest('live compilation, source refresh, progress, history and recovery', 
   const port = socket.address().port;
   await new Promise((resolve) => socket.close(resolve));
   const service = spawn(resolve(binary), ['serve', '--browse', '--no-cache', '--database', ':memory:', '--port', String(port), '--poll-ms', '50'], { cwd: directory });
-  let log = '';
-  service.stderr.on('data', (bytes) => { log += bytes; });
-  service.stdout.resume();
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   try {
-    const url = `http://127.0.0.1:${port}`;
-    for (let attempt = 0; ; attempt++) {
-      try { if ((await fetch(`${url}/api/status`)).ok) break; } catch {}
-      assert.ok(attempt < 600 && service.exitCode === null, log);
-      await Bun.sleep(50);
-    }
+    const { link, api } = await browserSession(service, port);
     const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
     page.setDefaultTimeout(15000);
     await browserAssets(page);
@@ -54,7 +46,7 @@ browserTest('live compilation, source refresh, progress, history and recovery', 
       if (pending) await route.fulfill({ json: [] });
       else await route.continue();
     });
-    await page.goto(url);
+    await page.goto(link);
     await page.locator('.code-line').first().waitFor();
     assert.equal(await page.locator('#compilation').inputValue(), '0');
     assert.equal(await page.locator('#live-progress').getAttribute('value'), '1');
@@ -108,9 +100,9 @@ browserTest('live compilation, source refresh, progress, history and recovery', 
     await page.getByText('Available after compilation', { exact: true }).waitFor();
     assert.equal(await page.locator('#compilation').inputValue(), '0');
     for (let attempt = 0; ; attempt++) {
-      const status = await (await fetch(`${url}/api/status`)).json();
+      const status = await (await api('status')).json();
       if (status.phase === 'watching') break;
-      assert.ok(attempt < 600, log);
+      assert.ok(attempt < 600, 'Timed out waiting for the live compilation');
       await Bun.sleep(50);
     }
     pending = false;

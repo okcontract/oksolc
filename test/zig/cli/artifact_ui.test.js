@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
-import { browserTest, browserOptions, browserAssets } from './browser-test.js';
+import { browserTest, browserOptions, browserAssets, browserSession } from './browser-test.js';
 
 browserTest('ABI inspection, bytecode, exports, compiler parity and live edits', async () => {
   const { binary, chromium, chrome, screenshots } = await browserOptions('artifact_ui_smoke');
@@ -46,20 +46,14 @@ interface Empty {}
   const socket = net.createServer(); socket.listen(0, '127.0.0.1'); await once(socket, 'listening');
   const port = socket.address().port; await new Promise((resolve) => socket.close(resolve));
   const service = spawn(resolve(binary), ['serve', '--browse', '--no-cache', '--database', ':memory:', '--port', String(port)], { cwd: directory });
-  let log = ''; service.stderr.on('data', (bytes) => { log += bytes; }); service.stdout.resume();
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   try {
-    const url = `http://127.0.0.1:${port}`;
-    for (let attempt = 0; ; attempt++) {
-      try { if ((await (await fetch(`${url}/api/status`)).json()).phase === 'watching') break; } catch {}
-      assert.ok(attempt < 600 && service.exitCode === null, log);
-      await Bun.sleep(50);
-    }
-    const output = await (await fetch(`${url}/api/output`)).json();
+    const { url, link, api } = await browserSession(service, port, true);
+    const output = await (await api('output')).json();
     assert.ok(!output.errors?.some((error) => error.severity === 'error'), JSON.stringify(output.errors));
     const contracts = output.contracts['src/Types.sol'], data = contracts.Types;
     // Inspection fields must not change ABI, metadata or either bytecode object.
-    const request = await (await fetch(`${url}/api/request`)).json();
+    const request = await (await api('request')).json();
     request.settings.outputSelection = { '*': { '*': ['abi', 'metadata', 'evm.bytecode.object', 'evm.deployedBytecode.object'] } };
     const ordinary = spawnSync(resolve(binary), ['standard-json', '--no-cache'], { input: JSON.stringify(request), encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
     assert.equal(ordinary.status, 0, ordinary.stderr);
@@ -77,7 +71,7 @@ interface Empty {}
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url });
     await mkdir(screenshots, { recursive: true });
     const errors = []; page.on('pageerror', (error) => errors.push(error.message));
-    await page.goto(`${url}/#source=src%2FTypes.sol&tab=abi&contract=Types`);
+    await page.goto(link + '&source=src%2FTypes.sol&tab=abi&contract=Types');
     await page.locator('.abi-entry').first().waitFor();
     assert.equal(await page.locator('.abi-entry').count(), data.abi.length);
     assert.equal(await page.locator('.inspector').isVisible(), false);

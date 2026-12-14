@@ -8,11 +8,15 @@ const Store = @import("store.zig").Store;
 const Highlight = @import("highlight.zig");
 const Live = @import("live.zig").Status;
 
+const Token = [64]u8;
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, store: *Store, port: u16, live: ?*Live) !void {
     if (port == 0) return error.InvalidPort;
     if (live == null and try store.latest() == null) return error.EmptyDatabase;
     if (live == null) try store.freeze();
-    var handler: Handler = .{ .store = store, .port = port, .live = live };
+    var secret: [32]u8 = undefined;
+    try io.randomSecure(&secret);
+    var handler: Handler = .{ .store = store, .port = port, .live = live, .token = std.fmt.bytesToHex(secret, .lower) };
     var server = try httpz.Server(*Handler).init(io, allocator, .{
         .address = .localhost(port),
         .workers = .{ .count = 1, .min_conn = 1, .max_conn = 32, .large_buffer_count = 2, .retain_allocated_bytes = 64 * 1024 },
@@ -27,7 +31,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, store: *Store, port: u16, l
     router.get("/app.js", script, .{});
     router.get("/api/:route", api, .{});
     var buffer: [256]u8 = undefined;
-    try std.Io.File.stderr().writeStreamingAll(io, try std.mem.print(&buffer, "oksolc browser: http://127.0.0.1:{d}/\nPress Ctrl+C to stop.\n", .{port}));
+    // The fragment stays out of HTTP request URLs and the static assets.
+    try std.Io.File.stderr().writeStreamingAll(io, try std.mem.print(&buffer, "oksolc browser: http://127.0.0.1:{d}/#token={s}\nKeep this link private. Press Ctrl+C to stop.\n", .{ port, handler.token }));
     // listen owns and joins the library's bounded workers. The caller joins
     // the single live compiler task before destroying the shared store.
     try server.listen();
@@ -37,6 +42,7 @@ const Handler = struct {
     store: *Store,
     port: u16,
     live: ?*Live,
+    token: Token,
 
     pub fn dispatch(self: *Handler, action: httpz.Action(*Handler), req: *httpz.Request, res: *httpz.Response) !void {
         res.header("X-Content-Type-Options", "nosniff");
@@ -133,7 +139,19 @@ fn number(value: ?[]const u8, default: i64) !i64 {
     return result;
 }
 
+fn authorized(expected: Token, header: ?[]const u8) bool {
+    const supplied = std.mem.cutPrefix(u8, header orelse return false, "Bearer ") orelse return false;
+    return supplied.len == expected.len and std.crypto.timing_safe.eql(Token, expected, supplied[0..expected.len].*);
+}
+
 fn api(self: *Handler, req: *httpz.Request, res: *httpz.Response) !void {
+    // Protect status, workspace data and archived snapshots alike, before
+    // looking up the route or reading any project state.
+    if (!authorized(self.token, req.header("authorization"))) {
+        res.status = 401;
+        res.header("WWW-Authenticate", "Bearer");
+        return res.json(.{ .@"error" = "Open the private link printed by oksolc for this session." }, .{});
+    }
     if (std.mem.eql(u8, req.param("route").?, "status")) {
         const snapshot: Live.Snapshot = if (self.live) |live| live.get() else .{};
         const state = snapshot.state;
@@ -213,6 +231,18 @@ fn api(self: *Handler, req: *httpz.Request, res: *httpz.Response) !void {
         .output => try store.documentAlloc(res.arena, id, .output) orelse return Handler.notFound(self, req, res),
         .request => try store.documentAlloc(res.arena, id, .request) orelse return Handler.notFound(self, req, res),
     };
+}
+
+test "browser API requires an exact per-launch bearer token" {
+    const token: Token = @splat('a');
+    const header = "Bearer " ++ token;
+    try std.testing.expect(authorized(token, header));
+    try std.testing.expect(!authorized(token, null));
+    try std.testing.expect(!authorized(token, &token));
+    try std.testing.expect(!authorized(token, "Basic " ++ token));
+    try std.testing.expect(!authorized(token, header[0 .. header.len - 1]));
+    try std.testing.expect(!authorized(token, header ++ "a"));
+    try std.testing.expect(!authorized(@splat('b'), header));
 }
 
 test "browser origin guard rejects remote hosts origins and cross-site requests" {

@@ -18,6 +18,8 @@ def run(cli):
         args = ['--browse', '--no-cache', '--database', ':memory:', '--poll-ms', '30']
         with browser(cli, root, args, command='serve', wait_for_compilation=False) as port:
             assert request(port, '/')[0] == 200
+            assert request(port, '/api/status', authenticated=False)[0] == 401
+            assert request(port, '/api/project?compilation=0', authenticated=False)[0] == 401
             until(lambda: data(port, 'status')['phase'] == 'stale')
             assert data(port, 'status')['latest'] is None
             assert data(port, 'compilations') == []

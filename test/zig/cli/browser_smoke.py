@@ -6,16 +6,25 @@ Real CLI/HTTP/SQL boundaries; no browser or third-party Python dependency.
 """
 import concurrent.futures
 import contextlib
+from dataclasses import dataclass, field
 import hashlib
 import http.client
 import json
+import os
 import pathlib
+import re
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+
+
+@dataclass(frozen=True)
+class Browser:
+    port: int
+    token: str = field(repr=False)
 
 
 @contextlib.contextmanager
@@ -27,21 +36,29 @@ def browser(cli, directory, arguments, command="browse", wait_for_compilation=Tr
         process = subprocess.Popen([cli, command, "--port", str(port), *arguments], cwd=directory, stdout=log, stderr=log, env=env)
         try:
             deadline = time.monotonic() + 45
+            server = None
             while True:
+                if server is None:
+                    output = os.pread(log.fileno(), log.tell(), 0)
+                    match = re.search(rb"oksolc browser: http://127\.0\.0\.1:(\d+)/#token=([0-9a-f]{64})\n", output)
+                    if match:
+                        assert int(match[1]) == port
+                        server = Browser(port, match[2].decode())
                 try:
-                    status, _, body = request(port, "/api/compilations")
-                    ready = status == 200 and (not wait_for_compilation or json.loads(body))
-                    if ready and wait_for_compilation and command == 'serve':
-                        ready = data(port, 'status')['phase'] == 'watching'
-                    if ready:
-                        break
+                    if server:
+                        status, _, body = request(server, "/api/compilations")
+                        ready = status == 200 and (not wait_for_compilation or json.loads(body))
+                        if ready and wait_for_compilation and command == 'serve':
+                            ready = data(server, 'status')['phase'] == 'watching'
+                        if ready:
+                            break
                 except OSError:
                     pass
                 if process.poll() is not None or time.monotonic() > deadline:
-                    log.seek(0)
-                    raise AssertionError(f"browser failed to start: {log.read().decode()}")
+                    output = re.sub(rb"#token=\S+", b"#token=[redacted]", os.pread(log.fileno(), log.tell(), 0))
+                    raise AssertionError(f"browser failed to start: {output.decode()}")
                 time.sleep(.05)
-            yield port
+            yield server
         finally:
             process.terminate()
             try:
@@ -51,10 +68,13 @@ def browser(cli, directory, arguments, command="browse", wait_for_compilation=Tr
                 process.wait(timeout=5)
 
 
-def request(port, path, headers=None, method="GET"):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+def request(server, path, headers=None, method="GET", *, authenticated=True):
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=15)
+    headers = dict(headers or {})
+    if authenticated and path.startswith("/api/"):
+        headers["Authorization"] = f"Bearer {server.token}"
     try:
-        connection.request(method, path, headers=headers or {})
+        connection.request(method, path, headers=headers)
         response = connection.getresponse()
         return response.status, dict(response.getheaders()), response.read()
     finally:
@@ -78,11 +98,20 @@ def main():
         (directory / "lib/Math.sol").write_text(library)
         database = str(directory / "workspace.sqlite")
         with browser(cli, directory, ["--no-cache", "--database", database, "Vault.sol"]) as port:
+            first_token = port.token
             status, headers, body = request(port, "/")
             assert status == 200 and b'oksolc' in body
             assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
-            for resource in ["/app.js", "/style.css"]:
-                assert request(port, resource)[0] == 200
+            for resource in ["/", "/app.js", "/style.css"]:
+                status, headers, body = request(port, resource)
+                assert status == 200 and first_token.encode() not in body
+                assert first_token not in str(headers) and "Set-Cookie" not in headers
+            for route in ["status", "compilations", "project", "source?source=Vault.sol", "request", "output"]:
+                status, headers, body = request(port, "/api/" + route, authenticated=False)
+                assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
+                assert headers["Cache-Control"] == "no-store" and first_token.encode() not in body
+                assert b"Vault" not in body
+            assert request(port, "/api/status", {"Authorization": "Bearer invalid"}, authenticated=False)[0] == 401
             assert request(port, "/", {"Host": "remote.example"})[0] == 403
             assert request(port, "/api/output", {"Origin": "https://remote.example"})[0] == 403
             assert request(port, "/api/output", {"Sec-Fetch-Site": "cross-site"})[0] == 403
@@ -121,6 +150,8 @@ def main():
             assert sql.execute("PRAGMA user_version").fetchone()[0] == 4
             assert sql.execute("SELECT count(*) FROM sqlite_schema WHERE name='target' OR name LIKE 'analysis_%' OR name LIKE 'inspection_%'").fetchone()[0] == 0
         with browser(cli, directory, ["--database", database]) as port:
+            assert port.token != first_token
+            assert request(port, "/api/output", {"Authorization": f"Bearer {first_token}"}, authenticated=False)[0] == 401
             assert request(port, "/api/output")[2] == output
             assert data(port, "source?source=lib%2FMath.sol")["content"] == library
         assert not (directory / ".oksolc").exists(), "explicit database must not create the default directory"

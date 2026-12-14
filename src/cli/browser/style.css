@@ -70,7 +70,8 @@ SPDX-License-Identifier: GPL-3.0
   #line-position { flex: none; color: var(--accent); padding: 0; font: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; anchor-name: --line-position; }
   #line-position:hover { text-decoration: underline; text-underline-offset: 3px; }
   .document-footer > div:last-child { flex-shrink: 0; white-space: nowrap; }
-  .document-footer a:hover { color: var(--accent); }
+  #download-request { padding: 0; }
+  #download-request:hover { color: var(--accent); }
   .inspector { display: flex; flex-direction: column; border-left: 1px solid var(--border); min-height: 0; }
   .inspector-tabs { display: flex; gap: 12px; min-height: 53px; align-items: center; padding: 0 17px; border-bottom: 1px solid var(--border); font-size: 11px; }
   .inspector-content { padding: 18px; overflow: auto; flex: 1; min-height: 0; scrollbar-width: thin; }

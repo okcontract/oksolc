@@ -19,6 +19,8 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Require a fresh browser access token for each launch. Open the private
+  link printed by `oksolc browse` or `oksolc serve --browse`.
 - Bound historical source names in long-lived compiler sessions. A fresh
   frontend replaces the previous one when the history budget is exceeded.
 - Release temporary Yul identifiers after each Standard JSON request.

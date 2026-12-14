@@ -4,28 +4,40 @@
 // Optional real-browser check using the documented Vault/Math fixture. The
 // Playwright package and Chrome are supplied by the caller, never by the app.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { browserTest, browserOptions, browserAssets, startArchive } from './browser-test.js';
 
 browserTest('archive navigation, complete source buffers, artifacts and responsive layouts', async () => {
   const { binary, chromium, chrome, screenshots } = await browserOptions('browser_ui_smoke');
   const archive = await startArchive(binary);
-  const url = archive.url;
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 950 }, colorScheme: 'light' });
     await browserAssets(page);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    await page.goto(`${url}/#source=src%2FVault.sol`);
+    await page.goto(archive.url);
+    await page.getByText('Open the private link printed by oksolc for this session.').first().waitFor();
+    await page.goto(archive.link + '&source=src%2FVault.sol');
     await page.locator('.code-line').first().waitFor();
+    assert.ok(!page.url().includes('token='));
+    assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get('source'), 'src/Vault.sol');
+    for (const route of ['request', 'output']) {
+      const pending = page.waitForEvent('download');
+      await page.locator('#download-' + route).click();
+      const download = await pending;
+      assert.equal(download.suggestedFilename(), route + '.json');
+      const expected = await (await archive.api(route)).arrayBuffer();
+      assert.ok((await readFile(await download.path())).equals(Buffer.from(expected)));
+    }
     assert.equal(await page.locator('#filename').innerText(), 'Vault.sol');
     assert.ok(await page.locator('.token-keyword').count() > 10);
     assert.equal(await page.evaluate(() => window.sourceExecuted), undefined);
     assert.equal(await page.locator('.topbar #filename').count(), 1);
     assert.equal(await page.locator('.source-toolbar').count(), 0);
     assert.ok((await page.locator('.code-line').first().boundingBox()).y < 150);
-    const filteredDiagnostics = await (await page.request.get(`${url}/api/diagnostics?hide_libraries=1`)).json();
-    const allDiagnostics = await (await page.request.get(`${url}/api/diagnostics`)).json();
+    const filteredDiagnostics = await (await archive.api('diagnostics?hide_libraries=1')).json();
+    const allDiagnostics = await (await archive.api('diagnostics')).json();
     assert.ok(filteredDiagnostics.length < allDiagnostics.length);
     await page.locator('#diagnostics-summary').click();
     const libraryFilter = page.getByRole('checkbox', { name: 'Hide library diagnostics' });
@@ -51,7 +63,7 @@ browserTest('archive navigation, complete source buffers, artifacts and responsi
     await page.goBack();
     await page.waitForFunction(() => document.getElementById('filename').textContent === 'Vault.sol');
     await page.locator('.code-line').first().waitFor();
-    const source = await (await page.request.get(`${url}/api/source?source=src%2FVault.sol`)).json();
+    const source = await (await archive.api('source?source=src%2FVault.sol')).json();
     const lines = source.content.split('\n').map((line) => line.replace(/\r$/, ''));
     assert.ok(lines.length > 250);
     assert.deepEqual(await page.locator('.code-line code').allTextContents(), lines);
