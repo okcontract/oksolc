@@ -124,7 +124,7 @@ pub fn readStandardInputChar(io: std.Io) StandardInputError!?u8 {
 }
 
 fn readInputByte(io: std.Io) std.Io.File.Reader.Error!?u8 {
-    var file_reader = std.Io.File.stdin().reader(io, &.{});
+    var file_reader = std.Io.File.stdin().readerStreaming(io, &.{});
     var byte: [1]u8 = undefined;
     const count = file_reader.interface.readSliceShort(&byte) catch
         return file_reader.err.?;
