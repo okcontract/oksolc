@@ -307,6 +307,10 @@ even when the test returns normally. For older suites that only expose a
 `failed()` getter, set `legacy_assertions = true` in the active profile or
 use `FOUNDRY_LEGACY_ASSERTIONS=true`.
 
+Changes made by `vm.deal`, `vm.setNonce`, and `vm.setNonceUnsafe` survive a
+caught call revert. Each test and fuzz trial still starts from its prepared
+fixture.
+
 The runner discovers Solidity suites under the configured test directory
 (default `test/`) and runs unit tests, fuzz tests and invariant campaigns.
 Use `--base-path PATH` to select another project or pass a specific source

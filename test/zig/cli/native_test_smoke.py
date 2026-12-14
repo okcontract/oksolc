@@ -307,6 +307,100 @@ contract IgnoredRevertInvariant {
     expect_outcomes(run(compiler, project, env, '--match-test', 'testClearedFlag'), {'testClearedFlag()': 'passed'})
 
 
+def check_persistent_writes(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function deal(address, uint256) external;
+    function setNonce(address, uint64) external;
+    function setNonceUnsafe(address, uint64) external;
+    function getNonce(address) external view returns (uint64);
+    function expectRevert() external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256) external returns (bool);
+}
+contract PersistenceTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    address constant target = address(12345);
+    uint256 ordinary;
+
+    function mutate(bool undo) external {
+        ordinary = 1;
+        vm.deal(target, 100);
+        vm.setNonce(target, 7);
+        vm.setNonceUnsafe(target, 3);
+        if (undo) revert();
+    }
+    function nested(bool undo) external {
+        try this.mutate(undo) {} catch {}
+        require(target.balance == 100 && vm.getNonce(target) == 3);
+        revert();
+    }
+    function testNested(bool undo) external {
+        require(target.balance == 0 && vm.getNonce(target) == 0);
+        try this.nested(undo) {} catch {}
+        require(target.balance == 100 && vm.getNonce(target) == 3 && ordinary == 0);
+    }
+    function testExpectedRevert() external {
+        vm.expectRevert();
+        this.mutate(true);
+        require(target.balance == 100 && vm.getNonce(target) == 3 && ordinary == 0);
+    }
+    function halt() external {
+        vm.deal(target, 200);
+        vm.setNonce(target, 9);
+        assembly { invalid() }
+    }
+    function testHalt() external {
+        try this.halt() {} catch {}
+        require(target.balance == 200 && vm.getNonce(target) == 9);
+    }
+    function transfer() internal {
+        (bool sent,) = target.call{value: 10}("");
+        require(sent);
+    }
+    function emptyRevert() external pure { revert(); }
+    function testSibling() external {
+        this.mutate(false);
+        transfer();
+        try this.emptyRevert() {} catch {}
+        require(target.balance == 110 && vm.getNonce(target) == 3);
+    }
+    function transferAndDeal() external {
+        transfer();
+        vm.deal(target, 0);
+        vm.deal(target, 50);
+        revert();
+    }
+    function testTransferRollsBack() external {
+        try this.transferAndDeal() {} catch {}
+        require(target.balance == 40);
+    }
+    function restoreAndRevert(uint256 id) external {
+        require(vm.revertToState(id));
+        vm.deal(target, 20);
+        vm.setNonce(target, 4);
+        revert();
+    }
+    function testSnapshot() external {
+        uint256 id = vm.snapshotState();
+        vm.deal(target, 50);
+        vm.setNonce(target, 8);
+        try this.restoreAndRevert(id) {} catch {}
+        require(target.balance == 20 && vm.getNonce(target) == 4);
+        require(vm.revertToState(id));
+        require(target.balance == 0 && vm.getNonce(target) == 0);
+    }
+}
+''')
+    expected = {name: 'passed' for name in (
+        'testNested(bool)', 'testExpectedRevert()', 'testHalt()', 'testSibling()',
+        'testTransferRollsBack()', 'testSnapshot()',
+    )}
+    for mode in ('--isolate', '--no-isolate'):
+        rows = expect_outcomes(run(compiler, project, env, mode, '--fuzz-runs', '8'), expected)
+        assert rows['testNested(bool)']['fuzz']['runs'] == 8, rows
+
+
 def check_events(compiler, project, env):
     write_project(project, EVENTS)
     rows = expect_outcomes(run(compiler, project, env), {
@@ -1068,6 +1162,7 @@ def main():
         config_home.mkdir(parents=True, exist_ok=True)
         (config_home / 'config.toml').write_text('cache = true\n')
         check_assertion_flags(compiler, root / 'assertions', env)
+        check_persistent_writes(compiler, root / 'writes', env)
         check_events(compiler, root / 'events', env)
         check_deployment_limit(compiler, root / 'deployment', env)
         check_deployment_warnings(compiler, root / 'deployment-warnings', env)

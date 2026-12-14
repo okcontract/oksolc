@@ -53,6 +53,7 @@ pub const Host = struct {
     pranks: std.ArrayList(Prank) = .empty,
     expected_events: events.Expectations = .{},
     expected_calls: events.Calls = .{},
+    writes: @import("native_test_writes.zig").Writes = .{},
     mocks: Mocks = .{},
     files: Files = .{},
     snapshots: std.ArrayList(?*Snapshot) = .empty,
@@ -156,6 +157,7 @@ pub const Host = struct {
         self.json_fixtures.deinit();
         self.expected_events.deinit(self.allocator);
         self.expected_calls.deinit(self.allocator);
+        self.writes.deinit(self.allocator);
         self.mocks.deinit(self.allocator);
         self.files.deinit(self.allocator);
         self.dropSnapshots(0);
@@ -173,6 +175,7 @@ pub const Host = struct {
         self.clearRevert();
         self.expected_events.reset();
         self.expected_calls.reset(self.allocator);
+        self.writes.reset();
         self.last_call_gas = null;
         self.last_frame_gas = null;
         self.recorded_logs = null;
@@ -340,6 +343,7 @@ pub const Host = struct {
                 try self.fixture.journalSnapshotBlock(tx, changes_fork, snapshot.block_hash_head);
                 try self.forks.restoreSnapshot(tx);
                 try @import("native_test_snapshot.zig").restore(tx, &snapshot.state);
+                try self.writes.noteRestore(tx, request.depth);
                 env.* = snapshot.environment;
                 self.fixture.block_hash_head = snapshot.block_hash_head;
                 if (changes_fork or self.forks.restored != null)
@@ -609,7 +613,7 @@ pub const Host = struct {
                 const nonce = std.math.cast(u64, try args.number(1)) orelse return error.InvalidCheatcodeArguments;
                 if (selector == 0xf8e18b57 and nonce < tx.world.getNonce(address)) return error.NonceWouldDecrease;
                 _ = try tx.warmAccount(address);
-                return tx.setNonce(address, nonce);
+                return self.writes.set(tx, request.depth, address, .nonce, nonce);
             },
             0x56ca623e, 0x6900a3ae, 0xa322c40e, 0xb11a19e8, 0x71dce7da, 0x71aad10d => return toString(selector, args, allocator, output),
             0xf4844814, 0xc31eb0e0, 0xf28dceb3, 0x11fb5b9c => { // expectRevert overloads
@@ -685,7 +689,7 @@ pub const Host = struct {
         const word = try args.number(1);
         if (selector != 0x667f9d70 and request.static) return error.StaticCheatcodeMutation;
         _ = try tx.warmAccount(address);
-        if (selector == 0xc88a5e6d) return tx.setBalance(address, word);
+        if (selector == 0xc88a5e6d) return self.writes.set(tx, request.depth, address, .balance, word);
         _ = try tx.warmStorage(address, word);
         if (selector == 0x667f9d70) {
             var result: [32]u8 = undefined;
@@ -721,6 +725,7 @@ pub const Host = struct {
     fn afterCall(context: ?*anyopaque, completion: evm.TestHost.Completion, allocator: std.mem.Allocator, output: *std.ArrayList(u8)) !evm.Status {
         const self: *Host = @ptrCast(@alignCast(context.?));
         try self.forks.completeRestore(&self.fixture, completion.depth, completion.status);
+        try self.writes.complete(completion.depth, completion.status);
         self.last_frame_gas = completion.gas;
         if (!completion.creation) self.last_call_gas = completion.gas;
         try self.expected_events.complete(self.allocator, completion);

@@ -67,6 +67,13 @@ jobs:
           zig build install version-smoke native-test-smoke -Dokevm=true -Doptimize=fast -j2 --summary all
           python3 test/zig/cli/release_smoke.py
 
+      - name: Verify the pinned host fixture with Forge
+        working-directory: okevm/tests/oksolc/project
+        run: |
+          forge test --offline --via-ir --optimize --match-contract HostSuite \
+            --no-cache --out "$RUNNER_TEMP/host-suite-out" \
+            --use "$GITHUB_WORKSPACE/oksolc/zig-out/bin/oksolc"
+
       - name: Run Solidity and local Anvil fork suites
         working-directory: okevm
         run: |
