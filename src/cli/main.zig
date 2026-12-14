@@ -443,6 +443,8 @@ fn foundryStandardJsonCommand(
             .base_path = base_path orelse ".",
             .include_paths = include_paths,
             .allow_paths = allow_paths,
+            // Forge lists library directories even in projects without dependencies.
+            .ignore_missing_allow_paths = true,
         },
     );
 }
@@ -3038,6 +3040,7 @@ const SourcePathConfiguration = struct {
     base_path: ?[]const u8,
     include_paths: []const []const u8 = &.{},
     allow_paths: ?[]const u8 = null,
+    ignore_missing_allow_paths: bool = false,
     max_total_bytes: usize = max_total_loaded_source_bytes,
 };
 
@@ -3078,7 +3081,10 @@ const FileSourceLoader = struct {
             var iterator = std.mem.splitScalar(u8, paths, ',');
             while (iterator.next()) |path| {
                 if (path.len == 0) return error.InvalidAllowedPath;
-                try self.addRoot(path, false);
+                self.addRoot(path, false) catch |err| {
+                    if (configuration.ignore_missing_allow_paths and err == error.FileNotFound) continue;
+                    return err;
+                };
             }
         }
         return self;

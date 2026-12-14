@@ -73,6 +73,14 @@ def main():
         assert command('--standard-json', '--no-cache', input_text=request) == selected
         compiled = json.loads(selected)
         assert compiled['contracts']['C.sol']['C']['evm']['bytecode']['object']
+        # Forge passes both paths even when the project has no lib directory.
+        project = root.resolve()
+        missing = project / 'lib'
+        forge_args = ('--allow-paths', f'{project},{missing}', '--base-path', str(project), '--standard-json')
+        assert command(*forge_args, '--no-cache', input_text=request) == selected
+        assert not missing.exists()
+        command(*forge_args, '--include-path', str(missing), '--no-cache', input_text=request, success=False)
+        command('--standard-json', '--base-path', str(missing), '--no-cache', input_text=request, success=False)
         assert command('standard-json', '--no-cache', '--solc-version', '0.8.39',
                        '--parallel', '--jobs', '6', '-', input_text=request) == selected
 
