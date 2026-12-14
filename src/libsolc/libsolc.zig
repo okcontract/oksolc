@@ -311,6 +311,10 @@ fn abiCString(allocation: AbiAllocation) []const u8 {
 }
 
 pub const Dispatcher = struct {
+    /// Used by derived BigInt values on the caller and joined backend workers.
+    /// Must be thread-safe and outlive any retained frontend state. Infallible
+    /// arithmetic panics on exhaustion. Parsing and formatting are fallible.
+    arithmetic_allocator: std.mem.Allocator = std.heap.smp_allocator,
     optimizer_profiler: ?*Profiler = null,
 
     pub fn compiler(self: *Dispatcher) common.standard_json.Compiler {
@@ -364,6 +368,8 @@ pub const Dispatcher = struct {
         shared_frontend_state: ?*FrontendRevisionState,
         request_key: ?ArtifactKey,
     ) common.standard_json.CompileError!common.standard_json.Output {
+        const arithmetic = @import("big_int").ArithmeticScope.init(self.arithmetic_allocator);
+        defer arithmetic.deinit();
         var callback_state: CallbackState = .{
             .allocator = allocator,
             .loader = request.source_loader,

@@ -494,6 +494,21 @@ valid within one `session.statistics().frontend.source_id_epoch`. Look up
 IDs again when this value changes. Standard JSON output IDs still follow
 the current compilation's source order.
 
+### Arithmetic allocation
+
+Zig callers can set `CompilerSession.Options.arithmetic_allocator` or
+`StandardJsonDispatcher.arithmetic_allocator` for derived BigInt values.
+SQLite sessions accept the same setting through `Options.session`. The
+allocator must be thread-safe and remain valid until session destruction,
+including while retained frontend values are being released. The default
+is `std.heap.smp_allocator`. A low-level caller can use
+`solidity.libsolutil.big_int.ArithmeticScope.init(allocator)` and defer
+`scope.deinit()` to restore its previous thread binding.
+
+Parsing and formatting use their explicit allocators and report allocation
+failure. Arithmetic operations with infallible signatures panic on allocation
+failure. This also applies when embedding the compiler through the C ABI.
+
 ### Yul name lifetimes
 
 Standard JSON compilation releases temporary Yul names after each request.

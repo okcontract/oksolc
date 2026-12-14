@@ -384,7 +384,10 @@ pub const ObjectOptimizer = struct {
         }
 
         _ = self.optimization_run_count.fetchAdd(1, .monotonic);
-        try OptimiserSuite.runProfiledWithValidatedNames(
+        // The optimizer owns a synchronized backing allocator. Temporary
+        // pass arenas must be reclaimable even when the AST lives in an arena.
+        try OptimiserSuite.runWithScratch(
+            allocator,
             meter,
             object,
             settings.optimize_stack_allocation,

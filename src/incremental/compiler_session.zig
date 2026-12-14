@@ -51,6 +51,9 @@ pub const SessionStatistics = struct {
 /// different session remain supported.
 pub const CompilerSession = struct {
     pub const Options = struct {
+        /// Thread-safe backing for derived BigInt values. Must outlive the
+        /// session. Infallible arithmetic panics if this allocator is exhausted.
+        arithmetic_allocator: std.mem.Allocator = std.heap.smp_allocator,
         source_history_limits: ArtifactStoreModule.CacheLimits =
             FrontendRevisionState.default_source_history_limits,
         response_cache_limits: ArtifactStoreModule.CacheLimits =
@@ -108,6 +111,7 @@ pub const CompilerSession = struct {
     ) CompilerSession {
         return .{
             .compiler_fingerprint = compiler_fingerprint,
+            .dispatcher = .{ .arithmetic_allocator = options.arithmetic_allocator },
             .memory_store = MemoryArtifactStore.initWithLimits(
                 allocator,
                 options.response_cache_limits,
@@ -149,6 +153,7 @@ pub const CompilerSession = struct {
             return error.UnidentifiedCompilerBuild;
         return .{
             .compiler_fingerprint = compiler_fingerprint,
+            .dispatcher = .{ .arithmetic_allocator = options.arithmetic_allocator },
             .memory_store = MemoryArtifactStore.initWithLimits(
                 allocator,
                 options.response_cache_limits,

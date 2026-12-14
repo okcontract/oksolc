@@ -60,6 +60,24 @@ test "public CompilerSession retains exact Standard JSON responses" {
     try std.testing.expectEqual(@as(u64, 1), statistics.memory_response_hits);
 }
 
+test "public compiler session uses its arithmetic allocator and releases derived values" {
+    var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    {
+        var session = CompilerSession.initWithOptions(std.testing.allocator, .{
+            .arithmetic_allocator = accounting.allocator(),
+        });
+        defer session.deinit();
+        const input =
+            \\{"language":"Solidity","sources":{"A.sol":{"content":"contract A { uint constant x = 2 ** 80; }"}},"settings":{"outputSelection":{"*":{"*":["abi"]}}}}
+        ;
+        var output = try session.compile(std.testing.allocator, .{ .input = input });
+        defer output.deinit();
+        try std.testing.expect(std.mem.find(u8, output.bytes, "\"abi\"") != null);
+        try std.testing.expect(accounting.allocations > 0);
+    }
+    try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
+}
+
 test "public dependency mask marker exposes explicit collection ownership" {
     const allocator = std.testing.allocator;
     var registry = incremental.SourceRegistry.init(allocator);

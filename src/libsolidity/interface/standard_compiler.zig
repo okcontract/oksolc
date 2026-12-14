@@ -76,6 +76,7 @@ const OptimiserSuite = @import("../../libyul/optimiser/suite.zig").OptimiserSuit
 const ObjectOptimizer = @import("../../libyul/object_optimizer.zig").ObjectOptimizer;
 const BackendArtifactCache = @import("../../incremental/backend_artifact_cache.zig").BackendArtifactCache;
 const CompatibilityIds = @import("../../incremental/compatibility_ids.zig");
+const ArithmeticScope = @import("big_int").ArithmeticScope;
 const CompilationScope = @import("../../incremental/compilation_scope.zig");
 const FrontendRevisionState = @import("../../incremental/frontend_revision_state.zig").FrontendRevisionState;
 const PhaseKey = @import("../../incremental/phase_key.zig");
@@ -2910,6 +2911,7 @@ test "parallel group cancellation joins an outstanding worker" {
 
 const ParallelViaIRJob = struct {
     compilation_scope: ?*const CompilationScope.Frame,
+    arithmetic_allocator: std.mem.Allocator,
     yul_names: ?*YulStrings.Repository,
     artifact_arena: *std.heap.ArenaAllocator,
     artifact_arena_transferred: bool = false,
@@ -3173,6 +3175,8 @@ fn runParallelViaIRJob(job: *ParallelViaIRJob, background: bool) void {
     // ancestry alive through cache diagnostics and the completion callback.
     const activation = CompilationScope.activate(job.compilation_scope);
     defer activation.deinit();
+    const arithmetic = ArithmeticScope.init(job.arithmetic_allocator);
+    defer arithmetic.deinit();
     const name_scope = YulStrings.activate(job.yul_names);
     defer name_scope.deinit();
     if (background) job.progress.worker(job.contract_name, true);
@@ -3340,6 +3344,7 @@ fn appendSolidityViaIRArtifactsParallel(
             {
                 var job: ParallelViaIRJob = .{
                     .compilation_scope = CompilationScope.capture(),
+                    .arithmetic_allocator = ArithmeticScope.capture(),
                     .yul_names = YulStrings.capture(),
                     .artifact_arena = try ArtifactOutput.createArena(allocator, parallel_allocator),
                     .contract = contract,
