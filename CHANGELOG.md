@@ -19,6 +19,8 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Bound canonical JSON object sorting to O(n log n) key comparisons while
+  preserving bytewise key order in compact and pretty output.
 - Reject symlinked parent directories for compiler and watch output,
   optimizer profiles and browser databases.
 - Require a fresh browser access token for each launch. Open the private

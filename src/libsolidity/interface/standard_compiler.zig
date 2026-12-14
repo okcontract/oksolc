@@ -426,7 +426,7 @@ pub fn compileSolidityStandardJsonAlloc(
     var reporter = Diagnostics.ErrorReporter.init(allocator);
     defer reporter.deinit();
 
-    const initial_source_order = try sortedObjectIndices(arena, sources);
+    const initial_source_order = try JSON.sortedObjectIndices(arena, sources);
     for (initial_source_order) |object_index| {
         const source_name = sources.keys()[object_index];
         const source_entry = &sources.values()[object_index];
@@ -5266,21 +5266,6 @@ fn sortParsedSourcesByRegistry(
 
     parsed_sources.deinit(allocator);
     parsed_sources.* = .fromOwnedSlice(sorted);
-}
-
-fn sortedObjectIndices(
-    allocator: std.mem.Allocator,
-    object: *const std.json.ObjectMap,
-) std.mem.Allocator.Error![]usize {
-    const indices = try allocator.alloc(usize, object.count());
-    for (indices, 0..) |*slot, index| slot.* = index;
-    const keys = object.keys();
-    std.mem.sort(usize, indices, keys, struct {
-        fn lessThan(names: []const []const u8, left: usize, right: usize) bool {
-            return std.mem.order(u8, names[left], names[right]) == .lt;
-        }
-    }.lessThan);
-    return indices;
 }
 
 fn appendDiagnostic(
