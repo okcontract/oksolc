@@ -662,8 +662,10 @@ fn nativeTestCommand(
     else
         null;
     var record: runner.history.Record = previous orelse .{};
+    if (record.sources.len != 0 or record.include_paths.len != 0 or effective.positionals[0].len != 0 or args.@"include-path".len != 0)
+        record.cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", scratch);
     var replay_ids: ?[]const runner.history.CaseId = null;
-    if (previous != null) {
+    if (previous) |*saved| {
         if (record.cases.len != 0 and record.trust_fork_rpc and args.@"trust-fork-rpc" == 0)
             return try terminal.fail(init.io, "The previous run used --trust-fork-rpc. Repeat --trust-fork-rpc to replay without proofs or run oksolc test for a fresh run with proof verification.", .{});
         replay_ids = record.cases;
@@ -676,10 +678,10 @@ fn nativeTestCommand(
         if (record.fail_on_revert) args.@"invariant-fail-on-revert" = 1;
         if (record.internal_reverts) args.@"allow-internal-expect-revert" = 1;
         if (effective.positionals[0].len == 0 and parsed.args.@"test-dir" == null)
-            effective.positionals[0] = try replayPaths(init, scratch, record.cwd, record.sources);
+            effective.positionals[0] = try saved.pathsFrom(scratch, record.cwd, saved.sources);
         if (args.@"allow-read".len == 0) args.@"allow-read" = record.read_paths;
         if (args.@"include-path".len == 0)
-            args.@"include-path" = try replayPaths(init, scratch, record.cwd, record.include_paths);
+            args.@"include-path" = try saved.pathsFrom(scratch, record.cwd, saved.include_paths);
     } else if (args.rerun) |value| {
         replay_ids = try scratch.dupe(runner.history.CaseId, &.{try runner.history.CaseId.parse(value)});
     }
@@ -693,8 +695,6 @@ fn nativeTestCommand(
     record.sources = effective.positionals[0];
     record.include_paths = args.@"include-path";
     record.read_paths = args.@"allow-read";
-    if (record.sources.len != 0 or record.include_paths.len != 0)
-        record.cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", scratch);
     const foundry_profile = init.environ_map.get("FOUNDRY_PROFILE") orelse record.profile;
     record.profile = foundry_profile;
     const foundry = try test_config.Settings.load(scratch, init.io, project.project_root, foundry_profile);
@@ -897,15 +897,6 @@ fn testHistoryPath(init: std.process.Init, arena: std.mem.Allocator, project: Pa
     if (!try prepareTrustedArtifactCacheDirectory(arena, init.io, path, project.security_root))
         return error.TestHistoryUnavailable;
     return path;
-}
-
-fn replayPaths(init: std.process.Init, arena: std.mem.Allocator, cwd: []const u8, paths: []const []const u8) ![]const []const u8 {
-    if (paths.len == 0) return paths;
-    const current = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
-    if (std.mem.eql(u8, cwd, current)) return paths;
-    const resolved = try arena.alloc([]const u8, paths.len);
-    for (paths, resolved) |path, *target| target.* = try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
-    return resolved;
 }
 
 // Rebuild replay arguments from parsed values so option-like paths and private

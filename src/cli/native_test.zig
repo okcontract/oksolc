@@ -331,8 +331,8 @@ pub fn run(init: std.process.Init, compilation: *const Compilation, options: Opt
                 try failures.append(results, row.caseId());
             };
             try failures.appendSlice(results, unresolved);
-            // A narrower replay filter must not hide missing cases on the next retry.
-            var record = if (unresolved.len != 0) options.replay_history.?.* else options.history_record;
+            var record = options.history_record;
+            if (unresolved.len != 0) try record.restoreSelection(results, options.replay_history.?);
             record.cases = failures.items;
             record.trust_fork_rpc = options.fork_state_access == .trusted_rpc;
             record.save(init.io, path) catch |err| {

@@ -286,8 +286,11 @@ oksolc test --rerun-failed
 `--rerun-failed` matches each saved source, contract, and test signature.
 If a test was renamed, removed, or filtered out, the command exits with
 code 1 and keeps its ID alongside any tests that still fail. JSON reports
-list missing IDs in `unresolved`. Run the full suite with `oksolc test`
-to replace the history after an intentional rename or removal.
+list missing IDs in `unresolved`. If a replay runs only some saved tests,
+the next retry uses the original sources and filters with the latest
+execution settings, including the fuzz seed, for all remaining tests.
+Run the full suite with `oksolc test` to replace the history after an
+intentional rename or removal.
 
 The runner reads the active Foundry profile and uses import remappings from
 both `remappings.txt` and `foundry.toml`. If both define the same context and

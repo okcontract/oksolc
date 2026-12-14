@@ -79,6 +79,21 @@ pub const Record = struct {
     read_paths: []const []const u8 = &.{},
     cwd: []const u8 = "",
 
+    pub fn pathsFrom(self: *const Record, arena: std.mem.Allocator, cwd: []const u8, paths: []const []const u8) ![]const []const u8 {
+        if (paths.len == 0 or std.mem.eql(u8, self.cwd, cwd)) return paths;
+        const resolved = try arena.alloc([]const u8, paths.len);
+        for (paths, resolved) |path, *target| target.* = try std.Io.Dir.path.resolveAlloc(arena, &.{ self.cwd, path });
+        return resolved;
+    }
+
+    // Keep the original scope for unresolved IDs, but use this run's execution settings.
+    pub fn restoreSelection(self: *Record, arena: std.mem.Allocator, previous: *const Record) !void {
+        self.options.@"match-contract" = previous.options.@"match-contract";
+        self.options.@"match-test" = previous.options.@"match-test";
+        self.options.@"test-dir" = previous.options.@"test-dir";
+        self.sources = try previous.pathsFrom(arena, self.cwd, previous.sources);
+    }
+
     pub fn load(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Record {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return error.NoTestHistory,

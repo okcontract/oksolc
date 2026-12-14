@@ -643,6 +643,35 @@ contract Suite {
     expect_outcomes(run(compiler, project, env, '--rerun-failed'), {})
 
 
+def check_partial_replay_options(compiler, project, env):
+    write_project(project, 'contract SuiteA { function testA(uint256) public pure { revert(); } }')
+    (project / 'test/Other.t.sol').write_text('contract SuiteB { function testB(uint256) public pure { revert(); } }')
+    sources = ['test/Case.t.sol', 'test/Other.t.sol']
+    both = {'testA(uint256)': 'failed', 'testB(uint256)': 'failed'}
+    initial = run(compiler, project, env, '--match-contract', 'Suite', '--fuzz-seed', '1',
+                  '--optimizer-runs', '10', *sources)
+    expect_outcomes(initial, both)
+
+    # Narrow the selection from a different directory and change the campaign.
+    (project / 'test/vendor').mkdir()
+    partial = run(compiler, project, env, '--rerun-failed', '--match-contract', 'SuiteA',
+                  '--match-test', 'testA', '--fuzz-seed', '2', '--optimizer-runs', '20',
+                  '--invariant-depth', '7', '--no-isolate', '--include-path', 'vendor',
+                  'Case.t.sol', cwd=project / 'test')
+    failed = expect_outcomes(partial, {'testA(uint256)': 'failed'})
+    assert failed['testA(uint256)']['fuzz']['seed'] == 2, partial
+    saved = json.loads(failure_history(project, env).read_text())
+    assert saved['options'] == {'match-contract': 'Suite', 'fuzz-seed': 2, 'optimizer-runs': 20,
+                                'invariant-depth': 7}, saved
+    assert saved['isolate'] is False, saved
+    assert [Path(saved['cwd'], path).resolve() for path in saved['include_paths']] == [project / 'test/vendor'], saved
+    assert [Path(saved['cwd'], path).resolve() for path in saved['sources']] == [project / path for path in sources], saved
+
+    retried = expect_outcomes(run(compiler, project, env, '--rerun-failed'), both)
+    assert retried['testA(uint256)'] == failed['testA(uint256)'], retried
+    assert retried['testB(uint256)']['fuzz']['seed'] == 2, retried
+
+
 def check_trusted_replay(compiler, project, env):
     write_project(project, 'contract Suite { function testA() public pure { revert(); } }')
     failed = {'testA()': 'failed'}
@@ -893,6 +922,7 @@ def main():
         check_halmos_discovery(compiler, root / 'halmos', env)
         check_rerun_failed(compiler, root / 'retry', env)
         check_incomplete_replay(compiler, root / 'incomplete-replay', env)
+        check_partial_replay_options(compiler, root / 'partial-replay', env)
         check_trusted_replay(compiler, root / 'trusted-replay', env)
         check_warm_progress(compiler, root / 'warm', env)
 
