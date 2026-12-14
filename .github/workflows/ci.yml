@@ -64,13 +64,13 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/oksolc-cache
           XDG_CONFIG_HOME: ${{ runner.temp }}/oksolc-config
         run: |
-          zig build install version-smoke native-test-smoke -Dokevm=true -Doptimize=ReleaseFast -j2 --summary all
+          zig build install version-smoke native-test-smoke -Dokevm=true -Doptimize=fast -j2 --summary all
           python3 test/zig/cli/release_smoke.py
 
       - name: Run Solidity and local Anvil fork suites
         working-directory: okevm
         run: |
-          zig build oksolc-test test-forks -Doptimize=ReleaseFast -j2 --summary all \
+          zig build oksolc-test test-forks -Doptimize=fast -j2 --summary all \
             "-Doksolc-bin=$GITHUB_WORKSPACE/oksolc/zig-out/bin/oksolc"
 
   test:
@@ -81,16 +81,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Debug keeps safety checks without optimizing every unit-test binary.
+          # The debug mode keeps safety checks without optimizing every unit-test binary.
           - suite: unit
             runner: ubuntu-latest
-            optimize: Debug
+            optimize: debug
             targets: test-unit
             browser: true
           # Exercise the production compiler separately, in parallel.
           - suite: compiler
             runner: ubuntu-24.04
-            optimize: ReleaseFast
+            optimize: fast
             targets: build-cli cli-smoke libsolc-c-smoke compatibility-check
             browser: false
     steps:

@@ -34,7 +34,7 @@ pub fn openDirectory(io: std.Io, path: []const u8, permissions: ?Dir.Permissions
         if (std.mem.eql(u8, part.name, ".")) continue;
         // Expand only the fixed macOS system aliases at the filesystem root.
         // Even here, open the physical components without following links.
-        if (builtin.os.tag == .macos and (std.mem.eql(u8, part.path, "/tmp") or
+        if (builtin.target.os.tag == .macos and (std.mem.eql(u8, part.path, "/tmp") or
             std.mem.eql(u8, part.path, "/var") or std.mem.eql(u8, part.path, "/etc")))
         {
             const private = try current.openDir(io, "private", options);

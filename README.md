@@ -153,7 +153,7 @@ Release builds default to the compiler alone, regardless of the contents
 of `../okevm`. Build the CLI, shared library, and C header with
 
 ```sh
-zig build install -Dokevm=false -Doptimize=ReleaseFast
+zig build install -Dokevm=false -Doptimize=fast
 ```
 
 To include `oksolc test` in a release, start in a fresh oksolc checkout
@@ -163,15 +163,15 @@ to overwrite an existing directory.
 
 ```sh
 sh build_support/checkout-okevm.sh &&
-  zig build install -Dokevm=true -Doptimize=ReleaseFast
+  zig build install -Dokevm=true -Doptimize=fast
 ```
 
 The executable is at `zig-out/bin/oksolc`. The library and header are in
 `zig-out/lib` and `zig-out/include`. Add `zig-out/bin` to your `PATH` or append
 `--prefix "$HOME/.local"` to either build command.
 
-For development, omit `-Doptimize` for Debug mode, or use
-`-Doptimize=ReleaseSafe` for an optimized build with runtime safety checks. To
+For development, omit `-Doptimize` for `debug` mode, or use
+`-Doptimize=safe` for an optimized build with runtime safety checks. To
 build only the CLI, use `zig build build-cli`.
 
 The yyjson adapter, yyjson, and SQLite compile as separate build jobs shared by
@@ -190,7 +190,7 @@ nor TypeScript. To include `oksolc browse` and `oksolc serve --browse`, install
 the pinned browser tools and opt in:
 
 ```sh
-zig build -Doptimize=ReleaseFast -Dbrowser=true
+zig build -Doptimize=fast -Dbrowser=true
 ```
 
 Release builds strip debug information from `oksolc` and `libsolc` by default.
@@ -198,9 +198,9 @@ Use `-Dstrip=false` to keep symbols for debugging. For distribution, select a
 target and keep stripping enabled.
 
 ```sh
-zig build -Dtarget=aarch64-macos -Dokevm=false -Doptimize=ReleaseFast -Dstrip=true \
+zig build -Dtarget=aarch64-macos -Dokevm=false -Doptimize=fast -Dstrip=true \
   --prefix build/macos-arm64
-zig build -Dtarget=x86_64-linux-gnu -Dokevm=false -Doptimize=ReleaseFast -Dstrip=true \
+zig build -Dtarget=x86_64-linux-gnu -Dokevm=false -Doptimize=fast -Dstrip=true \
   --prefix build/linux-amd64
 ```
 
@@ -272,12 +272,12 @@ jobs = 4
 ## Run Solidity tests
 
 Follow [Build and install](#build-and-install) to fetch the pinned engine.
-Debug builds automatically use a sibling [okevm](https://github.com/okcontract/okevm)
+Builds in `debug` mode automatically use a sibling [okevm](https://github.com/okcontract/okevm)
 checkout at `../okevm`. Use `-Dokevm=false` to omit it or `-Dokevm=true`
 to require it in any build. To rebuild only the CLI and run a project, use
 
 ```sh
-zig build build-cli -Dokevm=true -Doptimize=ReleaseFast
+zig build build-cli -Dokevm=true -Doptimize=fast
 ./zig-out/bin/oksolc test --base-path /path/to/solidity-project
 ```
 
@@ -350,7 +350,7 @@ before contacting the provider and leaves the failure history intact.
 Run `oksolc test` to start a new run with proof verification.
 The `oksolc test --fork` option selects EVM execution rules.
 
-Run `zig build native-test-smoke -Dokevm=true -Doptimize=ReleaseFast` to
+Run `zig build native-test-smoke -Dokevm=true -Doptimize=fast` to
 check the runner. To test both RPC modes locally with Anvil, run
 `zig build test-forks -Doksolc-bin=/absolute/path/to/oksolc` from the engine
 checkout.
@@ -516,20 +516,20 @@ defer binding.deinit();
 
 ## Development
 
-CI runs unit and ownership tests in Debug and compiler interface and output
-checks in ReleaseFast, in parallel. Debug retains runtime safety checks and
-avoids optimizing every unit-test binary. Run the same checks locally:
+CI runs unit and ownership tests in `debug` mode alongside compiler interface
+and output checks in `fast` mode. The unit tests keep runtime safety checks
+and avoid optimizing every test binary.
 
 ```sh
-zig build test-unit -Doptimize=Debug -Dbrowser=true
-zig build cli-smoke libsolc-c-smoke compatibility-check -Doptimize=ReleaseFast
+zig build test-unit -Doptimize=debug -Dbrowser=true
+zig build cli-smoke libsolc-c-smoke compatibility-check -Doptimize=fast
 zig build fmt-check
 zig build lint
 ```
 
-The separate fuzz workflow runs in ReleaseSafe. `zig build test` still runs
+The separate fuzz workflow runs in `safe` mode. `zig build test` still runs
 the combined suite, including compiler smoke tests, compatibility checks, and
-fuzz seeds; use `-Doptimize=ReleaseSafe` for a full optimized safety-check run.
+fuzz seeds. Use `-Doptimize=safe` for a full optimized safety-check run.
 
 CI validates workflow definitions with actionlint. Run the same check locally
 before changing the workflows:
@@ -543,7 +543,7 @@ unit-test executables. For browser changes, use:
 
 ```sh
 zig build typecheck-browser test-browser-types
-zig build browser-smoke test-cli test-browser-store -Dbrowser=true -Doptimize=ReleaseSafe
+zig build browser-smoke test-cli test-browser-store -Dbrowser=true -Doptimize=safe
 ```
 
 Compiler and CLI tests also work without the browser tools; omit `-Dbrowser=true`
@@ -576,7 +576,7 @@ compared byte-for-byte with a clean compilation of the same revision, including
 compiler errors and later recovery:
 
 ```sh
-zig build fuzz-incremental -Doptimize=ReleaseSafe --fuzz=250 -j2
+zig build fuzz-incremental -Doptimize=safe --fuzz=250 -j2
 ```
 
 The slower external campaign additionally compares each revision with a pinned
@@ -611,7 +611,7 @@ On failure it saves both the original history and a reduced reproducer under
 collecting distinct failures while skipping duplicate diagnostic signatures:
 
 ```sh
-zig build fuzz-reference -Doptimize=ReleaseSafe \
+zig build fuzz-reference -Doptimize=safe \
   -Dbenchmark-reference-solc=/path/to/solc-0.8.36 \
   -Dreference-fuzz-evm=/path/to/evmone \
   -Dreference-fuzz-session-mode=all \
@@ -639,14 +639,14 @@ and continues to use the reviewed frozen corpus.
 
 ## Benchmarks
 
-Run benchmarks on an otherwise idle machine with a native ReleaseFast build.
+Run benchmarks on an otherwise idle machine with a native `fast` build.
 Reports are written under `build/benchmarks`.
 
 The focused optimizer-cache checks and performance probes are available with:
 
 ```sh
-zig build test-optimizer-caches -Doptimize=Debug
-zig build benchmark-optimizer-caches -Doptimize=ReleaseFast
+zig build test-optimizer-caches -Doptimize=debug
+zig build benchmark-optimizer-caches -Doptimize=fast
 ```
 
 The probe takes one sample per case with no warmups. It compares the cached CSE
@@ -660,35 +660,35 @@ allocator metadata and bucket overhead. The default 8 MiB limit covers retained
 item and verbatim payload, with a separate 2,048-entry limit.
 
 To compile the CLI and benchmark executables together before timing, use
-`zig build build-benchmarks -Doptimize=ReleaseFast`. Zig schedules independent
+`zig build build-benchmarks -Doptimize=fast`. Zig schedules independent
 builds across the available cores; use `-jN` to set a concurrency limit.
 
 The local suite checks exact Standard JSON output against system `solc`, then
 times three contracts:
 
 ```sh
-zig build benchmark-local -Doptimize=ReleaseFast \
+zig build benchmark-local -Doptimize=fast \
   -Dbenchmark-reference-solc=solc -Dbenchmark-runs=3
 ```
 
 For focused compiler and optimizer workloads:
 
 ```sh
-zig build benchmark-zbench -Doptimize=ReleaseFast
+zig build benchmark-zbench -Doptimize=fast
 ```
 
 For incremental compilation, the synthetic edit traces check output
 compatibility and record cache metrics:
 
 ```sh
-zig build benchmark-incremental -Doptimize=ReleaseFast
+zig build benchmark-incremental -Doptimize=fast
 ```
 
 The external suite compares both compilers at Solidity 0.8.39 by default.
 Replay the imported Standard JSON requests without project downloads or Forge:
 
 ```sh
-zig build benchmark-external -Doptimize=ReleaseFast \
+zig build benchmark-external -Doptimize=fast \
   -Dbenchmark-reference-solc=solc -Dbenchmark-runs=3 -Dbenchmark-warmups=1 \
   -- --bundled-requests
 ```
@@ -702,7 +702,7 @@ Select projects with repeated `--project NAME` flags. For example, to compare
 only Pendle, including all its production contracts and imported dependencies:
 
 ```sh
-zig build benchmark-external -Doptimize=ReleaseFast \
+zig build benchmark-external -Doptimize=fast \
   -- --bundled-requests --project pendle-v2-2026-09-16
 ```
 
@@ -710,7 +710,7 @@ To download the pinned projects and capture fresh requests through Forge:
 
 ```sh
 test/benchmarks/external-setup.sh
-zig build benchmark-external -Doptimize=ReleaseFast
+zig build benchmark-external -Doptimize=fast
 ```
 
 Setup also accepts `--project NAME`. Project checkouts go in the ignored
@@ -719,7 +719,7 @@ are retained under `build/benchmarks/external/<project>/requests/`. To repeat
 the comparison using exactly those requests:
 
 ```sh
-zig build benchmark-external -Doptimize=ReleaseFast \
+zig build benchmark-external -Doptimize=fast \
   -- --reuse-captured-requests build/benchmarks/external
 ```
 
@@ -728,7 +728,7 @@ where per-project JSON reports and numeric summaries are written. The direct
 launcher accepts compiler paths and the measured run count:
 
 ```sh
-zig build build-cli -Doptimize=ReleaseFast
+zig build build-cli -Doptimize=fast
 test/benchmarks/external-compare.sh --bundled-requests \
   solc zig-out/bin/oksolc 3
 ```

@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) !void {
         "browser",
         "Include the web browser (requires Bun and TypeScript)",
     ) orelse false;
-    const okevm_enabled = b.option(bool, "okevm", "Include okevm for native Solidity tests (auto-detected in Debug, off in release builds)") orelse detect: {
+    const okevm_enabled = b.option(bool, "okevm", "Include okevm for native Solidity tests (auto-detected in debug, off in release builds)") orelse detect: {
         if (optimize != .debug) break :detect false;
         const manifest = package.dependencies.okevm.path ++ "/build.zig.zon";
         const path = try b.root.join(b.allocator, manifest);
@@ -349,9 +349,7 @@ pub fn build(b: *std.Build) !void {
     const parser_fuzz_module = b.createModule(.{
         .root_source_file = b.path("src/fuzz_parser.zig"),
         .target = target,
-        // Zig 0.16.0's Debug test runner cannot rebuild fuzz tests with
-        // coverage instrumentation. ReleaseSafe retains safety checks and is
-        // fast enough for sustained fuzzing.
+        // Keep runtime safety checks enabled during optimized fuzzing.
         .optimize = .safe,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_module },
@@ -1094,7 +1092,7 @@ pub fn build(b: *std.Build) !void {
 
     const test_step = b.step("test", "Run all Zig tests and smoke tests");
     test_step.dependOn(check_step);
-    // CI runs these in Debug and the compiler interfaces in ReleaseFast, so
+    // CI runs these in debug and the compiler interfaces in fast, so
     // the broad suite does not optimize another copy of every test binary.
     const unit_test_step = b.step("test-unit", "Run unit, ownership, and terminal tests without compiler smoke tests or fuzzers");
     test_step.dependOn(unit_test_step);
@@ -1721,7 +1719,7 @@ fn addBenchmarks(
 ) void {
     const build_benchmarks_step = b.step(
         "build-benchmarks",
-        "Build ReleaseFast benchmark executables in parallel without running them",
+        "Build benchmark executables in fast mode in parallel without running them",
     );
     if (benchmarkGuard(b, build_benchmarks_step, target, optimize, 1)) {
         build_benchmarks_step.dependOn(&cli.step);
@@ -1749,7 +1747,7 @@ fn addBenchmarks(
     }
     const benchmark_local_step = b.step(
         "benchmark-local",
-        "Compare ReleaseFast oksolc with system solc on three local fixtures",
+        "Compare oksolc in fast mode with system solc on three local fixtures",
     );
     if (benchmarkGuard(b, benchmark_local_step, target, optimize, benchmark_runs)) {
         const benchmark_local = b.addSystemCommand(&.{
@@ -1839,7 +1837,7 @@ fn addBenchmarks(
 
     const benchmark_external_step = b.step(
         "benchmark-external",
-        "Compare ReleaseFast oksolc output and performance with solc on 14 external projects",
+        "Compare oksolc and solc on 14 external projects using fast mode",
     );
     if (benchmarkGuard(b, benchmark_external_step, target, optimize, benchmark_runs)) {
         const benchmark_external = b.addSystemCommand(&.{
@@ -1893,7 +1891,7 @@ fn benchmarkGuard(
     runs: u32,
 ) bool {
     if (optimize != .fast) {
-        step.dependOn(&b.addFail("benchmark requires -Doptimize=ReleaseFast").step);
+        step.dependOn(&b.addFail("benchmark requires -Doptimize=fast").step);
         return false;
     }
     if (!target.query.isNative()) {

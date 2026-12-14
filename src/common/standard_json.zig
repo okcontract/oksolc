@@ -182,7 +182,7 @@ pub const Request = struct {
     /// Borrowed UTF-8 Standard Input JSON bytes. A terminator is not required.
     input: []const u8,
     solc_version: SolcVersion = SolcVersion.default,
-    /// Root-selected Zig 0.16 I/O backend. When absent, compilation retains
+    /// Caller-selected I/O backend. When absent, compilation retains
     /// the deterministic sequential implementation.
     io: ?std.Io = null,
     source_loader: ?SourceLoader = null,
