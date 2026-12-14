@@ -64,6 +64,7 @@ const RevisionCandidate = struct {
     finished: bool = false,
 
     fn deinit(self: *RevisionCandidate, allocator: std.mem.Allocator) void {
+        self.ids_by_name.deinit(allocator);
         for (self.records.items) |pending| {
             if (pending.owns_content) allocator.free(pending.record.content);
             if (pending.is_new) allocator.free(pending.record.name);
@@ -71,7 +72,6 @@ const RevisionCandidate = struct {
         self.changed_ids.deinit(allocator);
         self.parse_order.deinit(allocator);
         self.active_ids.deinit(allocator);
-        self.ids_by_name.deinit(allocator);
         self.record_indices.deinit(allocator);
         self.records.deinit(allocator);
         self.* = undefined;
@@ -96,6 +96,7 @@ pub const SourceRegistry = struct {
 
     pub fn deinit(self: *SourceRegistry) void {
         self.abortRevision();
+        self.ids_by_name.deinit(self.allocator);
         for (self.records.items) |entry| {
             if (entry.active) self.allocator.free(entry.content);
             self.allocator.free(entry.name);
@@ -103,7 +104,6 @@ pub const SourceRegistry = struct {
         self.changed_ids.deinit(self.allocator);
         self.parse_order.deinit(self.allocator);
         self.active_ids.deinit(self.allocator);
-        self.ids_by_name.deinit(self.allocator);
         self.records.deinit(self.allocator);
         self.* = undefined;
     }
