@@ -1210,7 +1210,7 @@ pub fn build(b: *std.Build) !void {
     const gas_meter_tests = b.addTest(.{
         .name = "gas-meter",
         .root_module = compiler_module,
-        .filters = &.{ "compiler module inventory", "MCOPY gas", "gas schedule", "gas consumption", "state-aware gas", "data gas" },
+        .filters = &.{ "compiler module inventory", "MCOPY gas", "gas schedule", "gas consumption", "state-aware gas", "data gas", "EVM Yul gas metrics" },
     });
     const run_gas_meter_tests = b.addRunArtifact(gas_meter_tests);
     dependOnValidation(&run_gas_meter_tests.step, addCompilerBuildIdentityValidation(b, gas_meter_tests, compiler_build_validation_identity));
@@ -1297,7 +1297,7 @@ pub fn build(b: *std.Build) !void {
     unit_test_step.dependOn(&run_yul_construction.step);
     const structured_yul_tests = b.addTest(.{
         .root_module = compiler_module,
-        .filters = &.{ "compiler module inventory", "source locations", "source snippets", "escaped string content", "Yul AST builder", "Yul AST template", "printer renders", "Yul stack", "AST copier", "object code transfer", "stack compression", "stack limit eva", "disambiguator", "function specializer", "object optimizer", "compiler session propagates cache OOM", "backend cache", "code size warnings", "structured Yul", "compiler session reloads optimized Yul", "compiler session reuses backend layers", "Yul simplification", "expression simplifier", "constant EVM arithmetic", "expression classes" },
+        .filters = &.{ "compiler module inventory", "source locations", "source snippets", "escaped string content", "Yul AST builder", "Yul AST template", "printer renders", "Yul stack", "AST copier", "object code transfer", "stack compression", "stack limit eva", "disambiguator", "function specializer", "object optimizer", "compiler session propagates cache OOM", "backend cache", "code size warnings", "structured Yul", "compiler session reloads optimized Yul", "compiler session reuses backend layers", "Yul simplification", "expression simplifier", "constant EVM arithmetic", "expression classes", "expression hashes" },
     });
     structured_yul_tests.stack_size = 32 * 1024 * 1024;
     structured_yul_step.dependOn(&b.addRunArtifact(structured_yul_tests).step);

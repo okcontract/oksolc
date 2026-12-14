@@ -38,10 +38,17 @@ pub const HasherBase = struct {
     }
 };
 
+pub const LiteralHashError = error{ NumericLiteral, UnlimitedLiteral };
+pub const BlockHashError = std.mem.Allocator.Error || LiteralHashError || error{
+    ForLoopInitRewriterNotRun,
+    InvalidAst,
+    SourceNotDisambiguated,
+};
+
 pub const ASTHasherBase = struct {
     hasher: HasherBase = .{},
 
-    fn hashLiteral(self: *ASTHasherBase, literal: *const AST.Literal) anyerror!void {
+    fn hashLiteral(self: *ASTHasherBase, literal: *const AST.Literal) LiteralHashError!void {
         self.hasher.hash64(literalTagHash("Literal"));
         if (!literal.value.unlimited())
             self.hasher.hash64(hashU256(try literal.value.value()))
@@ -91,7 +98,7 @@ pub const BlockHasher = struct {
     external_identifier_count: usize = 0,
     internal_identifier_count: usize = 0,
 
-    pub fn run(allocator: std.mem.Allocator, block: *const AST.Block) anyerror!BlockHashMap {
+    pub fn run(allocator: std.mem.Allocator, block: *const AST.Block) BlockHashError!BlockHashMap {
         var result = BlockHashMap.init(allocator);
         errdefer result.deinit();
         var hasher: BlockHasher = .{ .allocator = allocator, .block_hashes = &result };
@@ -106,7 +113,7 @@ pub const BlockHasher = struct {
         self.* = undefined;
     }
 
-    fn visitExpression(self: *BlockHasher, expression: *const AST.Expression) anyerror!void {
+    fn visitExpression(self: *BlockHasher, expression: *const AST.Expression) BlockHashError!void {
         switch (expression.*) {
             .literal => |*literal| try self.base.hashLiteral(literal),
             .identifier => |*identifier| try self.visitIdentifier(identifier),
@@ -121,7 +128,7 @@ pub const BlockHasher = struct {
         }
     }
 
-    fn visitIdentifier(self: *BlockHasher, identifier: *const AST.Identifier) anyerror!void {
+    fn visitIdentifier(self: *BlockHasher, identifier: *const AST.Identifier) std.mem.Allocator.Error!void {
         self.base.hasher.hash64(literalTagHash("Identifier"));
         const reference = self.variable_references.get(identifier.name) orelse blk: {
             const value: VariableReference = .{
@@ -140,7 +147,7 @@ pub const BlockHasher = struct {
         self.base.hasher.hash64(reference.id);
     }
 
-    fn visitStatement(self: *BlockHasher, statement: *const AST.Statement) anyerror!void {
+    fn visitStatement(self: *BlockHasher, statement: *const AST.Statement) BlockHashError!void {
         switch (statement.*) {
             .expression_statement => |*value| {
                 self.base.hasher.hash64(literalTagHash("ExpressionStatement"));
@@ -203,7 +210,7 @@ pub const BlockHasher = struct {
         }
     }
 
-    fn visitBlock(self: *BlockHasher, block: *const AST.Block) anyerror!void {
+    fn visitBlock(self: *BlockHasher, block: *const AST.Block) BlockHashError!void {
         self.base.hasher.hash64(literalTagHash("Block"));
         self.base.hasher.hash64(block.statements.items.len);
         if (block.statements.items.len == 0) return;
@@ -226,13 +233,13 @@ pub const BlockHasher = struct {
 pub const ExpressionHasher = struct {
     base: ASTHasherBase = .{},
 
-    pub fn run(expression: *const AST.Expression) anyerror!u64 {
+    pub fn run(expression: *const AST.Expression) LiteralHashError!u64 {
         var hasher: ExpressionHasher = .{};
         try hasher.visitExpression(expression);
         return hasher.base.hasher.hash;
     }
 
-    fn visitExpression(self: *ExpressionHasher, expression: *const AST.Expression) anyerror!void {
+    fn visitExpression(self: *ExpressionHasher, expression: *const AST.Expression) LiteralHashError!void {
         switch (expression.*) {
             .literal => |*literal| try self.base.hashLiteral(literal),
             .identifier => |identifier| {
@@ -273,7 +280,7 @@ pub const ExpressionFingerprint = struct {
         return self.base.hasher.hash;
     }
 
-    pub fn literal(value: *const AST.Literal) anyerror!u64 {
+    pub fn literal(value: *const AST.Literal) LiteralHashError!u64 {
         var result: ExpressionFingerprint = .{};
         try result.base.hashLiteral(value);
         return result.finish();
@@ -286,7 +293,7 @@ pub const ExpressionFingerprint = struct {
         return result.finish();
     }
 
-    pub fn run(expression: *const AST.Expression) anyerror!u64 {
+    pub fn run(expression: *const AST.Expression) LiteralHashError!u64 {
         return switch (expression.*) {
             .literal => |*value| literal(value),
             .identifier => |*value| identifier(value),
@@ -304,7 +311,7 @@ pub const ExpressionFingerprint = struct {
 };
 
 pub const ExpressionHash = struct {
-    pub fn hash(expression: *const AST.Expression) anyerror!u64 {
+    pub fn hash(expression: *const AST.Expression) LiteralHashError!u64 {
         return ExpressionHasher.run(expression);
     }
 };
@@ -515,6 +522,12 @@ fn cityHash64(bytes: []const u8) u64 {
         hashLen16(v.first, w.first) +% (shiftMix(y) *% city_k1) +% z,
         hashLen16(v.second, w.second) +% x,
     );
+}
+
+test "expression hashes report missing literal storage" {
+    const invalid: AST.Expression = .{ .literal = .{ .kind = .String, .value = .{} } };
+    try std.testing.expectError(error.NumericLiteral, ExpressionHasher.run(&invalid));
+    try std.testing.expectError(error.NumericLiteral, ExpressionFingerprint.run(&invalid));
 }
 
 test "expression hashes distinguish names and block hashes ignore local spelling" {

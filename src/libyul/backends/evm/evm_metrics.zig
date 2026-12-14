@@ -13,6 +13,12 @@ const Numeric = @import("../../../libsolutil/numeric.zig");
 
 pub const BigInt = Numeric.BigInt;
 
+pub const CostError = Gas.GasError || error{
+    FunctionsNotImplemented,
+    UnknownBuiltin,
+    UnlimitedLiteral,
+};
+
 pub const Costs = struct {
     run_gas: BigInt,
     data_gas: BigInt,
@@ -56,13 +62,13 @@ pub const GasMeter = struct {
         self.* = undefined;
     }
 
-    pub fn costs(self: *const GasMeter, expression: *const AST.Expression) anyerror!BigInt {
+    pub fn costs(self: *const GasMeter, expression: *const AST.Expression) CostError!BigInt {
         var split = try GasMeterVisitor.costs(expression, self.dialect, self.is_creation);
         defer split.deinit();
         return self.combineCosts(&split);
     }
 
-    pub fn instructionCosts(self: *const GasMeter, instruction: Instruction) anyerror!BigInt {
+    pub fn instructionCosts(self: *const GasMeter, instruction: Instruction) Gas.GasError!BigInt {
         var split = try GasMeterVisitor.instructionCosts(
             instruction,
             self.dialect,
@@ -104,7 +110,7 @@ pub const GasMeterVisitor = struct {
         expression: *const AST.Expression,
         dialect: *const EVMDialect,
         is_creation: bool,
-    ) anyerror!Costs {
+    ) CostError!Costs {
         var visitor = init(dialect, is_creation);
         defer visitor.deinit();
         try visitor.visitExpression(expression);
@@ -118,7 +124,7 @@ pub const GasMeterVisitor = struct {
         instruction: Instruction,
         dialect: *const EVMDialect,
         is_creation: bool,
-    ) anyerror!Costs {
+    ) Gas.GasError!Costs {
         var visitor = init(dialect, is_creation);
         defer visitor.deinit();
         try visitor.instructionCostsInternal(instruction);
@@ -128,7 +134,7 @@ pub const GasMeterVisitor = struct {
         };
     }
 
-    fn visitExpression(self: *GasMeterVisitor, expression: *const AST.Expression) anyerror!void {
+    fn visitExpression(self: *GasMeterVisitor, expression: *const AST.Expression) CostError!void {
         switch (expression.*) {
             .function_call => |*call| try self.visitFunctionCall(call),
             .literal => |*literal| try self.visitLiteral(literal),
@@ -136,7 +142,7 @@ pub const GasMeterVisitor = struct {
         }
     }
 
-    fn visitFunctionCall(self: *GasMeterVisitor, call: *const AST.FunctionCall) anyerror!void {
+    fn visitFunctionCall(self: *GasMeterVisitor, call: *const AST.FunctionCall) CostError!void {
         var index = call.arguments.items.len;
         while (index != 0) {
             index -= 1;
@@ -151,23 +157,23 @@ pub const GasMeterVisitor = struct {
         try self.instructionCostsInternal(instruction);
     }
 
-    fn visitLiteral(self: *GasMeterVisitor, literal: *const AST.Literal) anyerror!void {
+    fn visitLiteral(self: *GasMeterVisitor, literal: *const AST.Literal) CostError!void {
         const value = try literal.value.value();
-        try addUnsigned(&self.run_gas, try Gas.pushGas(value, self.dialect.evmVersion()));
-        try addUnsigned(&self.data_gas, self.singleByteDataGas());
+        addUnsigned(&self.run_gas, try Gas.pushGas(value, self.dialect.evmVersion()));
+        addUnsigned(&self.data_gas, self.singleByteDataGas());
         if (!self.dialect.evmVersion().hasPush0() or value != 0) {
             const bytes = Numeric.toBigEndian256(value);
             const length = @max(@as(usize, 1), Numeric.numberEncodingSize(u256, value));
-            try addUnsigned(
+            addUnsigned(
                 &self.data_gas,
                 Gas.dataGas(bytes[bytes.len - length ..], self.is_creation, self.dialect.evmVersion()),
             );
         }
     }
 
-    fn visitIdentifier(self: *GasMeterVisitor) anyerror!void {
-        try addUnsigned(&self.run_gas, try Gas.runGas(.DUP1, self.dialect.evmVersion()));
-        try addUnsigned(&self.data_gas, self.singleByteDataGas());
+    fn visitIdentifier(self: *GasMeterVisitor) Gas.GasError!void {
+        addUnsigned(&self.run_gas, try Gas.runGas(.DUP1, self.dialect.evmVersion()));
+        addUnsigned(&self.data_gas, self.singleByteDataGas());
     }
 
     fn singleByteDataGas(self: *const GasMeterVisitor) u32 {
@@ -180,19 +186,19 @@ pub const GasMeterVisitor = struct {
     fn instructionCostsInternal(
         self: *GasMeterVisitor,
         instruction: Instruction,
-    ) anyerror!void {
+    ) Gas.GasError!void {
         const run_cost: u32 = if (instruction == .EXP)
             Gas.GasCosts.exp_gas + Gas.GasCosts.expByteGas(self.dialect.evmVersion())
         else if (instruction == .KECCAK256)
             Gas.GasCosts.keccak256_gas + Gas.GasCosts.keccak256_word_gas
         else
             try Gas.runGas(instruction, self.dialect.evmVersion());
-        try addUnsigned(&self.run_gas, run_cost);
-        try addUnsigned(&self.data_gas, self.singleByteDataGas());
+        addUnsigned(&self.run_gas, run_cost);
+        addUnsigned(&self.data_gas, self.singleByteDataGas());
     }
 };
 
-fn addUnsigned(target: *BigInt, value: anytype) !void {
+fn addUnsigned(target: *BigInt, value: anytype) void {
     const Value = @TypeOf(value);
     const term = switch (@typeInfo(Value)) {
         .int => if (@bitSizeOf(Value) <= 64)
@@ -226,4 +232,7 @@ test "EVM Yul gas metrics combine execution and deployment costs" {
     var cost = try meter.costs(&literal);
     defer cost.deinit();
     try std.testing.expect(cost.compareUnsigned(0) == .gt);
+    try std.testing.expectError(error.InvalidGasTier, meter.instructionCosts(.SSTORE));
+    literal.literal.value.numeric_value = null;
+    try std.testing.expectError(error.UnlimitedLiteral, meter.costs(&literal));
 }
