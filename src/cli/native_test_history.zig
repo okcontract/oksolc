@@ -71,6 +71,8 @@ pub const Record = struct {
     no_cbor: bool = false,
     fail_on_revert: bool = false,
     internal_reverts: bool = false,
+    // Record the mode for comparison only. Trust always requires an explicit flag.
+    trust_fork_rpc: bool = false,
     isolate: ?bool = null,
     sources: []const []const u8 = &.{},
     include_paths: []const []const u8 = &.{},

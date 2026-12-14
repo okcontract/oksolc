@@ -528,6 +528,11 @@ contract InvariantTest {
     assert blocked.returncode == 1 and document['compile_errors'] and not document['tests'], blocked
 
 
+def failure_history(project, env):
+    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    return Path(env['XDG_CACHE_HOME']) / 'oksolc/projects-v2' / key / 'last-test-failures-v1.json'
+
+
 def check_rerun_failed(compiler, project, env):
     write_project(project, """
 contract SuiteA {
@@ -569,8 +574,7 @@ contract SuiteB {
                       '--invariant-runs', '1', '--invariant-depth', '1', '--allow-read', 'test',
                       '--test-env', 'PRIVATE=history-secret', 'test/Case.t.sol', profile='ci')
     assert initial.returncode == 1, initial
-    key = hashlib.sha256(os.fsencode(project)).hexdigest()
-    history = Path(env['XDG_CACHE_HOME']) / 'oksolc/projects-v2' / key / 'last-test-failures-v1.json'
+    history = failure_history(project, env)
     assert 'history-secret' not in history.read_text()
     other = project.parent / 'independent-project'
     (other / '.git').mkdir(parents=True)
@@ -636,6 +640,31 @@ contract Suite {
     assert empty.returncode == 1 and json.loads(empty.stdout)['unresolved'] == missing, empty
     source.write_text(original.replace('revert();', ''))
     expect_outcomes(run(compiler, project, env, '--rerun-failed'), {'testB()': 'passed'})
+    expect_outcomes(run(compiler, project, env, '--rerun-failed'), {})
+
+
+def check_trusted_replay(compiler, project, env):
+    write_project(project, 'contract Suite { function testA() public pure { revert(); } }')
+    failed = {'testA()': 'failed'}
+    expect_outcomes(run(compiler, project, env, '--trust-fork-rpc'), failed)
+    history = failure_history(project, env)
+    saved = history.read_bytes()
+    assert json.loads(saved)['trust_fork_rpc'] is True
+    blocked = run(compiler, project, env, '--rerun-failed')
+    assert blocked.returncode == 1 and 'Repeat --trust-fork-rpc' in blocked.stderr, blocked
+    assert history.read_bytes() == saved
+    expect_outcomes(run(compiler, project, env, '--rerun-failed', '--trust-fork-rpc'), failed)
+
+    # Histories saved before the mode was recorded replay with proof verification.
+    legacy = json.loads(saved)
+    del legacy['trust_fork_rpc']
+    history.write_text(json.dumps(legacy))
+    expect_outcomes(run(compiler, project, env, '--rerun-failed'), failed)
+    assert json.loads(history.read_bytes())['trust_fork_rpc'] is False
+
+    source = project / 'test/Case.t.sol'
+    source.write_text(source.read_text().replace('revert();', ''))
+    expect_outcomes(run(compiler, project, env, '--rerun-failed', '--trust-fork-rpc'), {'testA()': 'passed'})
     expect_outcomes(run(compiler, project, env, '--rerun-failed'), {})
 
 
@@ -864,6 +893,7 @@ def main():
         check_halmos_discovery(compiler, root / 'halmos', env)
         check_rerun_failed(compiler, root / 'retry', env)
         check_incomplete_replay(compiler, root / 'incomplete-replay', env)
+        check_trusted_replay(compiler, root / 'trusted-replay', env)
         check_warm_progress(compiler, root / 'warm', env)
 
 

@@ -133,7 +133,7 @@ const test_params = clap.parseParamsComptime(
     \\--isolate                       Run direct test calls and deployments as separate transactions (default).
     \\--no-isolate                    Share transaction-local state between calls from the test harness.
     \\--test-env <ASSIGNMENT>...      Explicit NAME=VALUE entries for test environment calls.
-    \\--trust-fork-rpc               Trust historical state from the configured RPC without proofs.
+    \\--trust-fork-rpc                Trust RPC state without proofs. Repeat on each failure replay.
     \\--show-logs                     Write Solidity console messages to stderr.
     \\--allow-read <PATH>...         Select readable project paths (default: working directory and descendants).
     \\--match-contract <TEXT>         Match text in a source:contract name.
@@ -664,6 +664,8 @@ fn nativeTestCommand(
     var record: runner.history.Record = previous orelse .{};
     var replay_ids: ?[]const runner.history.CaseId = null;
     if (previous != null) {
+        if (record.cases.len != 0 and record.trust_fork_rpc and args.@"trust-fork-rpc" == 0)
+            return try terminal.fail(init.io, "The previous run used --trust-fork-rpc. Repeat --trust-fork-rpc to replay without proofs or run oksolc test for a fresh run with proof verification.", .{});
         replay_ids = record.cases;
         inline for (@typeInfo(runner.history.SavedOptions).@"struct".field_names) |name| {
             const value = &@field(args.*, name);

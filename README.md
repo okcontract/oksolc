@@ -309,6 +309,10 @@ Pass the endpoint explicitly with
 `oksolc test --test-env "MAINNET_RPC_URL=$MAINNET_RPC_URL"`. The default
 verifies account and storage proofs against the selected block. Use
 `--trust-fork-rpc` to read historical state directly from a trusted provider.
+If the saved failures came from a trusted run, repeat the flag with
+`oksolc test --rerun-failed --trust-fork-rpc`. Without it, the replay stops
+before contacting the provider and leaves the failure history intact.
+Run `oksolc test` to start a new run with proof verification.
 The `oksolc test --fork` option selects EVM execution rules.
 
 Run `zig build native-test-smoke -Doptimize=fast` to check the runner. To test

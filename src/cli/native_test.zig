@@ -334,6 +334,7 @@ pub fn run(init: std.process.Init, compilation: *const Compilation, options: Opt
             // A narrower replay filter must not hide missing cases on the next retry.
             var record = if (unresolved.len != 0) options.replay_history.?.* else options.history_record;
             record.cases = failures.items;
+            record.trust_fork_rpc = options.fork_state_access == .trusted_rpc;
             record.save(init.io, path) catch |err| {
                 try terminal.message(init.io, .yellow, "Warning", "Could not save test failures for --rerun-failed [{s}]", .{@errorName(err)});
             };
