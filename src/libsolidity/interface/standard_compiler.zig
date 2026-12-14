@@ -98,6 +98,7 @@ const SourceReferenceFormatter = @import("../../liblangutil/source_reference_for
 const StreamProvider = @import("../../liblangutil/char_stream_provider.zig");
 const SynchronizedAllocator = @import("../../libsolutil/synchronized_allocator.zig").SynchronizedAllocator;
 const YulStackModule = @import("../../libyul/yul_stack.zig");
+const YulStrings = @import("../../libyul/yul_string.zig");
 const YulStack = YulStackModule.YulStack;
 
 pub const SourceContent = struct {
@@ -308,6 +309,10 @@ pub fn compileSolidityStandardJsonAlloc(
         synchronized_allocator.allocator()
     else
         allocator;
+    var names = try YulStrings.Repository.init(compilation_allocator);
+    defer names.deinit();
+    const name_scope = YulStrings.activate(&names);
+    defer name_scope.deinit();
     var local_object_optimizer: ObjectOptimizer = undefined;
     const object_optimizer = shared_object_optimizer orelse optimizer: {
         local_object_optimizer = ObjectOptimizer.init(compilation_allocator);
@@ -2911,6 +2916,7 @@ test "parallel group cancellation joins an outstanding async worker" {
 
 const ParallelViaIRJob = struct {
     compilation_scope: ?*const CompilationScope.Frame,
+    yul_names: ?*YulStrings.Repository,
     artifact_arena: *std.heap.ArenaAllocator,
     artifact_arena_transferred: bool = false,
     output: Json = .{ .object = .empty },
@@ -3173,6 +3179,8 @@ fn runParallelViaIRJob(job: *ParallelViaIRJob, background: bool) void {
     // ancestry alive through cache diagnostics and the completion callback.
     const activation = CompilationScope.activate(job.compilation_scope);
     defer activation.deinit();
+    const name_scope = YulStrings.activate(job.yul_names);
+    defer name_scope.deinit();
     if (background) job.progress.worker(job.contract_name, true);
     defer if (background) job.progress.worker(job.contract_name, false);
     defer job.progress.complete(job.contract_name);
@@ -3338,6 +3346,7 @@ fn appendSolidityViaIRArtifactsParallel(
             {
                 var job: ParallelViaIRJob = .{
                     .compilation_scope = CompilationScope.capture(),
+                    .yul_names = YulStrings.capture(),
                     .artifact_arena = try ArtifactOutput.createArena(allocator, parallel_allocator),
                     .contract = contract,
                     .compatibility_ids = compatibility_ids,
@@ -4305,6 +4314,10 @@ pub fn compileYulStandardJsonAlloc(
     shared_object_optimizer: ?*ObjectOptimizer,
     shared_backend_cache: ?*BackendArtifactCache,
 ) ![]u8 {
+    var names = try YulStrings.Repository.init(allocator);
+    defer names.deinit();
+    const name_scope = YulStrings.activate(&names);
+    defer name_scope.deinit();
     const backend_cache = shared_backend_cache;
     var output_arena = std.heap.ArenaAllocator.init(allocator);
     defer output_arena.deinit();

@@ -438,6 +438,26 @@ cache-max-bytes = "16GiB"
 cache-busy-timeout-ms = 250
 ```
 
+### Yul name lifetimes
+
+Standard JSON compilation releases temporary Yul names after each request.
+Inline assembly names live with the cached Solidity syntax tree. This applies
+to the CLI, Zig compiler sessions and the C ABI.
+
+Zig code that calls the low-level Yul parser directly can give a group of
+trees its own name repository. Bind it on each thread that interns names
+and keep it alive until all users of those names have finished. Without a
+binding, low-level calls use the shared repository until reset.
+
+```zig
+const names = solidity.libyul.yul_string;
+var repository = try names.Repository.init(allocator);
+defer repository.deinit();
+const binding = names.activate(&repository);
+defer binding.deinit();
+// Parse, use and release the Yul trees in this scope.
+```
+
 ## Development
 
 CI runs unit and ownership tests in Debug and compiler interface and output

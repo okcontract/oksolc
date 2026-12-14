@@ -17,6 +17,8 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Release temporary Yul identifiers after each Standard JSON request.
+  Cached inline assembly keeps its identifiers with the Solidity syntax tree.
 - Strip debug information from release builds of `oksolc` and `libsolc` by
   default. Use `-Dstrip=false` to retain it.
 - Remove obsolete vendored Zig 0.16 linting dependencies. The lint step uses

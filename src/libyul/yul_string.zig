@@ -4,8 +4,9 @@
 
 //! Interned Yul strings with deterministic FNV hashes.
 //!
-//! Handles borrow process-global repository storage and become invalid after
-//! `reset`, matching the lifetime contract of the C++ repository.
+//! Handles borrow their repository's storage. Compiler requests and retained
+//! syntax trees bind their own repositories. Unscoped low-level callers use
+//! the shared repository until `reset`.
 
 const std = @import("std");
 
@@ -146,13 +147,45 @@ var global_mutex: std.Io.Mutex = .init;
 var global_repository: ?Repository = null;
 var reset_callbacks: std.ArrayList(ResetCallback) = .empty;
 
+// Nested compiler invocations restore the caller's repository. Parallel jobs
+// borrow their producer's repository until joined, under the same interning lock.
+threadlocal var active_repository: ?*Repository = null;
+
+pub fn capture() ?*Repository {
+    return active_repository;
+}
+
+pub const Activation = struct {
+    repository: ?*Repository,
+    previous: ?*Repository,
+
+    pub fn deinit(self: Activation) void {
+        std.debug.assert(active_repository == self.repository);
+        active_repository = self.previous;
+    }
+};
+
+pub fn activate(repository: ?*Repository) Activation {
+    const result: Activation = .{ .repository = repository, .previous = active_repository };
+    active_repository = repository;
+    return result;
+}
+
 fn repositoryLocked() std.mem.Allocator.Error!*Repository {
+    if (active_repository) |repository| return repository;
     if (global_repository == null) {
         // Interning creates many small, process-lifetime allocations. Giving each
         // one directly to the page allocator amplifies the repository's RSS.
         global_repository = try Repository.init(std.heap.smp_allocator);
     }
     return &global_repository.?;
+}
+
+pub fn sharedEntryCountForTesting() usize {
+    if (!@import("builtin").is_test) @compileError("Only available in tests");
+    lockGlobal();
+    defer unlockGlobal();
+    return if (global_repository) |*repository| repository.index.count() else 0;
 }
 
 pub fn reset() std.mem.Allocator.Error!void {
@@ -208,7 +241,8 @@ pub const YulString = struct {
     }
 
     pub fn eql(self: YulString, other: YulString) bool {
-        return self.handle.entry == other.handle.entry;
+        if (self.handle.entry == other.handle.entry) return true;
+        return self.handle.hash == other.handle.hash and std.mem.eql(u8, handleString(self.handle), handleString(other.handle));
     }
 
     pub fn lessThan(self: YulString, other: YulString) bool {
@@ -253,4 +287,26 @@ test "repository hash index returns stable handles" {
         const repeated = try repository.stringToHandle(name);
         try std.testing.expectEqual(inserted, repeated);
     }
+}
+
+test "nested Yul name scopes restore the caller and own long generated names" {
+    var outer = try Repository.init(std.testing.allocator);
+    defer outer.deinit();
+    const binding = activate(&outer);
+    defer binding.deinit();
+    const text: [256]u8 = @splat('a');
+    const name = try YulString.init(&text);
+    {
+        var inner = try Repository.init(std.testing.allocator);
+        defer inner.deinit();
+        const nested = activate(&inner);
+        defer nested.deinit();
+        const copy = try YulString.init(try name.str());
+        try std.testing.expect(name.handle.entry != copy.handle.entry);
+        try std.testing.expect(name.eql(copy));
+        _ = try YulString.initGenerated(copy, 1);
+        try std.testing.expectEqual(2, inner.index.count());
+    }
+    try std.testing.expectEqual(name.handle, (try YulString.init(&text)).handle);
+    try std.testing.expectEqual(1, outer.index.count());
 }
