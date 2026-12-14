@@ -1692,7 +1692,7 @@ fn watchCommand(
                 init.io,
                 input_path,
                 init.gpa,
-                .limited(max_input_bytes),
+                .limited(max_input_bytes + 1),
             ) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
@@ -2191,7 +2191,7 @@ fn loadConfigFile(
         init.io,
         path,
         init.gpa,
-        .limited(max_project_config_bytes),
+        .limited(max_project_config_bytes + 1),
     ) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
@@ -3403,7 +3403,8 @@ fn readDocumentAlloc(init: std.process.Init, path: ?[]const u8, max_bytes: usize
             init.io,
             input_path,
             init.gpa,
-            .limited(max_bytes),
+            // readFileAlloc excludes its limit while allocRemaining includes it.
+            .limited(max_bytes +| 1),
         );
 
     var buffer: [16 * 1024]u8 = undefined;

@@ -34,7 +34,7 @@ pub const Settings = struct {
     /// Strings are owned by the command's discovery arena.
     pub fn load(allocator: std.mem.Allocator, io: std.Io, root: []const u8, profile: []const u8) !Settings {
         const path = try std.Io.Dir.path.join(allocator, &.{ root, config_filename });
-        const contents = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        const contents = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024 + 1)) catch |err| switch (err) {
             error.FileNotFound => return .{},
             else => return err,
         };

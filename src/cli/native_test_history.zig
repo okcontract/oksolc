@@ -95,7 +95,7 @@ pub const Record = struct {
     }
 
     pub fn load(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Record {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024 * 1024 + 1)) catch |err| switch (err) {
             error.FileNotFound => return error.NoTestHistory,
             else => return err,
         };

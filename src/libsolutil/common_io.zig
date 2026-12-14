@@ -34,7 +34,7 @@ pub fn formatBytesAlloc(
 
 /// Reads a regular file relative to `root`, following symlinks as upstream
 /// does.  Directories and other non-regular filesystem nodes are rejected
-/// before opening them for content reads.
+/// before opening them for content reads. Accepts at most `max_bytes` bytes.
 pub fn readFileAsStringAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -44,7 +44,8 @@ pub fn readFileAsStringAlloc(
 ) ReadFileError![]u8 {
     const stat = try root.statFile(io, path, .{ .follow_symlinks = true });
     if (stat.kind != .file) return error.NotAFile;
-    return root.readFileAlloc(io, path, allocator, .limited(max_bytes)) catch |err| switch (err) {
+    // readFileAlloc uses an exclusive limit, unlike Reader.allocRemaining.
+    return root.readFileAlloc(io, path, allocator, .limited(max_bytes +| 1)) catch |err| switch (err) {
         // Preserve the C++ NotAFile distinction if the node changes between
         // the stat and open operations.
         error.IsDir => error.NotAFile,
@@ -219,12 +220,28 @@ test "bounded stream helpers preserve bytes and partial reads" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
 
-test "whole-input limits are enforced" {
-    var reader: std.Io.Reader = .fixed("abcd");
-    try std.testing.expectError(
-        error.StreamTooLong,
-        readUntilEndAlloc(std.testing.allocator, &reader, 3),
-    );
+test "file and stream limits include exactly the maximum number of bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "", "a", "ab", "abc", "abcd" }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = data });
+        for ([_]usize{ 0, 3, std.math.maxInt(usize) }) |limit| {
+            var reader: std.Io.Reader = .fixed(data);
+            if (data.len > limit) {
+                try std.testing.expectError(error.StreamTooLong, readFileAsStringAlloc(allocator, io, tmp.dir, "input", limit));
+                try std.testing.expectError(error.StreamTooLong, readUntilEndAlloc(allocator, &reader, limit));
+                continue;
+            }
+            const file = try readFileAsStringAlloc(allocator, io, tmp.dir, "input", limit);
+            defer allocator.free(file);
+            const stream = try readUntilEndAlloc(allocator, &reader, limit);
+            defer allocator.free(stream);
+            try std.testing.expectEqualStrings(data, file);
+            try std.testing.expectEqualStrings(file, stream);
+        }
+    }
 }
 
 test "file reads reject directories and preserve content" {
