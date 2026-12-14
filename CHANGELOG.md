@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-12-14
+
+The default Solidity compatibility target remains `0.8.39`.
+
+### Added
+
+- Run Solidity unit tests, fuzz tests and invariant campaigns with `oksolc test`
+  and [okevm](https://github.com/okcontract/okevm). The runner reads Foundry
+  profiles and supports test filters, JSON reports and rerunning failures.
+- Fork RPC state at a pinned block with account and storage proofs by default.
+  Use `--trust-fork-rpc` when a trusted endpoint does not serve proofs.
+- Build the runner automatically with a sibling `../okevm` checkout. Use
+  `-Dokevm=true` to require the engine or `-Dokevm=false` to omit it.
+
+### Changed
+
+- Strip debug information from release builds of `oksolc` and `libsolc` by
+  default. Use `-Dstrip=false` to retain it.
+- Remove obsolete vendored Zig 0.16 linting dependencies. The lint step uses
+  the Zig 0.17 package pinned in `build.zig.zon`.
+
 ## 0.2.5 - 2026-11-21
 
 The default Solidity compatibility target is `0.8.39`.

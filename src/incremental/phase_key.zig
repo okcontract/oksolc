@@ -9,6 +9,7 @@ const build_options = @import("build_options");
 const CompilationOptions = @import("../libsolidity/interface/compilation_options.zig").CompilationOptions;
 const H256 = @import("key_hasher.zig").H256;
 const KeyHasher = @import("key_hasher.zig").KeyHasher;
+const NativeTestSelection = @import("common").standard_json.NativeTestSelection;
 const Identity = @import("identity.zig");
 const Version = @import("../libsolidity/interface/version.zig");
 
@@ -29,6 +30,7 @@ pub const ArtifactKind = enum(u8) {
     linked_deployed = 8,
     projected_output = 9,
     assembly_blueprint = 10,
+    native_test_response = 11,
 };
 
 fn DigestKey(comptime key_domain: []const u8) type {
@@ -195,6 +197,18 @@ pub const PhaseKeyBuilder = struct {
         self.hasher.addBytes(7, bytes);
     }
 
+    pub fn addNativeTestSelection(self: *PhaseKeyBuilder, selection: NativeTestSelection) void {
+        self.addInputBytes("native-test-selection");
+        self.addInputBytes(selection.match_contract orelse "");
+        self.addInputBytes(selection.match_test orelse "");
+        self.addInputBytes(&.{@intFromBool(selection.invariants_enabled)});
+        for (selection.filtered_sources.keys()) |name| self.addInputBytes(name);
+        if (selection.warning_paths.ignored.len != 0) {
+            self.hasher.addBytes(12, selection.warning_paths.project_root);
+            for (selection.warning_paths.ignored) |path| self.hasher.addBytes(13, path);
+        }
+    }
+
     pub fn addDependency(self: *PhaseKeyBuilder, dependency: ArtifactKey) void {
         const digest = dependency.digest();
         self.hasher.addDigest(8, &digest);
@@ -231,6 +245,10 @@ pub const PhaseFingerprints = struct {
 /// Semantic settings consumed before IR generation. Source contents and
 /// output projection remain separate invalidation dimensions.
 pub fn frontendFingerprint(options: *const CompilationOptions) FrontendFingerprint {
+    return frontendFingerprintWithIgnoredSources(options, &.{});
+}
+
+pub fn frontendFingerprintWithIgnoredSources(options: *const CompilationOptions, ignored_sources: []const []const u8) FrontendFingerprint {
     var hasher = KeyHasher.init("settings.frontend", 1);
     hasher.addBytes(1, options.frontend.evm_version.name());
     hasher.addU64(2, @intCast(options.frontend.remappings.items.len));
@@ -248,6 +266,7 @@ pub fn frontendFingerprint(options: *const CompilationOptions) FrontendFingerpri
     // frontend invalidation domain.
     hasher.addBool(10, options.optimizer.settings.run_yul_optimiser);
     hasher.addU64(11, @backingInt(options.frontend.solc_version));
+    for (ignored_sources) |name| hasher.addBytes(12, name);
     return hasher.finish();
 }
 

@@ -57,6 +57,7 @@ const EVMAssembly = @import("../../libevmasm/assembly.zig");
 const EVMMeter = @import("../../libevmasm/gas_meter.zig");
 const EVMVersion = @import("../../liblangutil/evm_version.zig").EVMVersion;
 const FixedHash = @import("../../libsolutil/fixed_hash.zig");
+const IpfsHash = @import("../../libsolutil/ipfs_hash.zig");
 const JSON = @import("../../libsolutil/json.zig");
 const Keccak256 = @import("../../libsolutil/keccak256.zig");
 const ProfilerModule = @import("../../libsolutil/profiler.zig");
@@ -226,6 +227,28 @@ inline fn reportProgress(
     if (progress) |reporter| reporter.report(update);
 }
 
+// Report completed sources within each pass. Whole-program passes have no
+// source denominator and keep the display indeterminate.
+const AnalysisProgress = struct {
+    update: StandardJson.ProgressUpdate,
+    reporter: ?StandardJson.ProgressReporter,
+
+    fn start(reporter: ?StandardJson.ProgressReporter, name: []const u8, total: usize) AnalysisProgress {
+        const update: StandardJson.ProgressUpdate = .{
+            .stage = .analyzing_sources,
+            .item_name = name,
+            .estimated_total_items = total,
+        };
+        reportProgress(reporter, update);
+        return .{ .update = update, .reporter = reporter };
+    }
+
+    fn advance(self: *AnalysisProgress) void {
+        self.update.completed_items += 1;
+        reportProgress(self.reporter, self.update);
+    }
+};
+
 /// Uses the layered backend cache only when a long-lived owner supplies one.
 /// One-shot compilations retain the direct lowering path and avoid encoding
 /// artifacts that cannot be reused after the request returns.
@@ -278,6 +301,7 @@ pub fn compileSolidityStandardJsonAlloc(
     shared_object_optimizer: ?*ObjectOptimizer,
     shared_backend_cache: ?*BackendArtifactCache,
     revision: *FrontendRevisionState.Revision,
+    native_test_selection: ?StandardJson.NativeTestSelection,
 ) ![]u8 {
     var synchronized_allocator = SynchronizedAllocator.init(allocator);
     const compilation_allocator = if (io != null)
@@ -328,12 +352,12 @@ pub fn compileSolidityStandardJsonAlloc(
         },
     };
     defer settings.deinit();
-    const frontend_fingerprint = PhaseKey.frontendFingerprint(&settings);
+    const warning_paths: StandardJson.WarningPaths = if (native_test_selection) |tests| tests.warning_paths else .{};
 
     if (settings.frontend.evm_version_deprecation_warning)
         try appendEvmDeprecationWarning(arena, errors_value, solc_version);
 
-    if (requestsSolidityEvmOutput(&settings.projection.output_selection) and !settings.ir.via_ir) {
+    if ((native_test_selection != null or requestsSolidityEvmOutput(&settings.projection.output_selection)) and !settings.ir.via_ir) {
         const message = "Zig port: Solidity EVM output requires \"settings.viaIR\": true; the legacy direct-codegen pipeline is unsupported.";
         try appendError(
             arena,
@@ -393,6 +417,8 @@ pub fn compileSolidityStandardJsonAlloc(
     }
 
     const source_registry = revision.registry();
+    var reporter = Diagnostics.ErrorReporter.init(allocator);
+    defer reporter.deinit();
 
     const initial_source_order = try sortedObjectIndices(arena, sources);
     for (initial_source_order) |object_index| {
@@ -419,6 +445,8 @@ pub fn compileSolidityStandardJsonAlloc(
             }
         }
         const registered = try source_registry.upsert(source_name, source_contents);
+        if (try warning_paths.ignores(allocator, source_name, null))
+            try reporter.ignored_warning_sources.put(allocator, source_name, {});
         try source_registry.appendParseOrder(registered.id);
     }
 
@@ -432,8 +460,6 @@ pub fn compileSolidityStandardJsonAlloc(
     defer if (!syntax_adopted) candidate_syntax.deinit();
     var source_edges: std.ArrayList(SourceEdge) = .empty;
     defer source_edges.deinit(allocator);
-    var reporter = Diagnostics.ErrorReporter.init(allocator);
-    defer reporter.deinit();
 
     // zlinter-disable-next-line require_errdefer_dealloc - deferred optional payload cleanup covers success and error returns
     var parsing_probe: ?ProfilerModule.OptionalProbe =
@@ -457,8 +483,9 @@ pub fn compileSolidityStandardJsonAlloc(
         });
         try candidate_syntax.ensureSourceCapacity(source_registry.knownCount());
         const syntax_source = syntax: {
+            const warnings_ignored = reporter.ignored_warning_sources.contains(source.name);
             if (revision.previousSyntax(source_id)) |previous|
-                if (previous.reusableFor(
+                if (previous.warnings_ignored == warnings_ignored and previous.reusableFor(
                     &source.content_digest,
                     settings.frontend.evm_version,
                     solc_version,
@@ -472,6 +499,7 @@ pub fn compileSolidityStandardJsonAlloc(
                 };
 
             const diagnostic_start = reporter.diagnostics().len;
+            const warnings_before_parse = reporter.warningCount();
             var parsed = try SolidityParser.parseSourceWithVersion(
                 allocator,
                 source.content,
@@ -498,6 +526,11 @@ pub fn compileSolidityStandardJsonAlloc(
                 return err;
             };
             errdefer created.release();
+            created.warnings_ignored = warnings_ignored;
+            // A later profile may free up warning slots that this source needed.
+            if (created.completeness == .parsed and warnings_before_parse != reporter.warningCount() and
+                reporter.warningCount() >= Diagnostics.ErrorReporter.max_warnings_allowed)
+                created.completeness = .truncated_diagnostics;
             try candidate_syntax.adoptParsed(source_id, created);
             break :syntax created;
         };
@@ -559,6 +592,8 @@ pub fn compileSolidityStandardJsonAlloc(
                 callback_result.response_or_error_message,
             );
             const registered = try source_registry.upsert(import_path, imported_content);
+            if (try warning_paths.ignores(allocator, import_path, callback_result.lookup_root))
+                try reporter.ignored_warning_sources.put(allocator, import_path, {});
             try source_registry.appendParseOrder(registered.id);
             try source_edges.append(allocator, .{
                 .importer = source_id,
@@ -586,7 +621,7 @@ pub fn compileSolidityStandardJsonAlloc(
     }
     const source_graph = try revision.finish(
         source_edges.items,
-        frontend_fingerprint,
+        PhaseKey.frontendFingerprintWithIgnoredSources(&settings, reporter.ignored_warning_sources.keys()),
         source_fingerprints,
     );
     const source_node_counts = try arena.alloc(
@@ -658,7 +693,7 @@ pub fn compileSolidityStandardJsonAlloc(
     const compatibility_id_resolver = try semantic.buildCompatibilityIds(source_node_counts);
 
     if (!settings.frontend.stop_after_parsing) {
-        const frontend_only = requestsOnlyImplementedSolidityFrontendArtifacts(
+        const frontend_only = native_test_selection == null and requestsOnlyImplementedSolidityFrontendArtifacts(
             &settings.projection.output_selection,
         );
         // Annotations retain pointers into both semantic owners. Keep them
@@ -701,6 +736,7 @@ pub fn compileSolidityStandardJsonAlloc(
                 compilation_allocator,
                 object_optimizer,
                 backend_cache,
+                if (native_test_selection) |selection| .{ .roots = sources, .selection = selection } else null,
             ) catch |err| switch (err) {
                 error.FatalDiagnostic => false,
                 error.StackTooDeep => recovered: {
@@ -764,8 +800,11 @@ pub fn compileSolidityStandardJsonAlloc(
             try output_sources.object.put(arena, source_name, source_result);
         }
         try output.object.put(arena, "sources", output_sources);
-        if (artifact_contracts.object.count() != 0)
+        if (artifact_contracts.object.count() != 0) {
+            if (native_test_selection != null)
+                try compactNativeTestMetadata(compilation_allocator, arena, &artifact_contracts);
             try output.object.put(arena, "contracts", artifact_contracts);
+        }
         if (final_errors.array.items.len == 0) _ = output.object.orderedRemove("errors");
         return finishOutput(allocator, &output);
     }
@@ -867,6 +906,7 @@ fn analyzeSolidityFrontend(
     parallel_allocator: std.mem.Allocator,
     object_optimizer: *ObjectOptimizer,
     backend_cache: ?*BackendArtifactCache,
+    native_tests: ?NativeTestOutput,
 ) !bool {
     if (analyze_sources.len != parsed_sources.len)
         return error.InvalidSolidityParserState;
@@ -876,7 +916,9 @@ fn analyzeSolidityFrontend(
     );
     defer allocator.free(source_entries);
 
+    var indexing = AnalysisProgress.start(progress, "indexing sources", parsed_sources.len);
     for (parsed_sources, 0..) |*parsed, index| {
+        defer indexing.advance();
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         const source_annotation = try soliditySourceUnitAnnotation(&parsed.tree, root);
         if (analyze_sources[index]) {
@@ -893,7 +935,9 @@ fn analyzeSolidityFrontend(
         };
     }
 
+    var imports = AnalysisProgress.start(progress, "linking imports", parsed_sources.len);
     for (parsed_sources, 0..) |*parsed, source_index| {
+        defer imports.advance();
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         for (root.payload.source_unit.nodes) |node| {
             if (node.nodeKind() != .import_directive) continue;
@@ -955,7 +999,9 @@ fn analyzeSolidityFrontend(
         analyzed_source_order_len += 1;
     }
     const analyzed_source_order = analyzed_source_order_storage[0..analyzed_source_order_len];
+    var syntax = AnalysisProgress.start(progress, "checking syntax and scopes", source_order.len);
     for (source_order) |source_index| {
+        defer syntax.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         if (!analyze_sources[source_index]) {
@@ -1000,7 +1046,9 @@ fn analyzeSolidityFrontend(
     );
     defer resolver.deinit();
 
+    var registration = AnalysisProgress.start(progress, "registering declarations", source_order.len);
     for (source_order) |source_index| {
+        defer registration.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         const registered = if (analyze_sources[source_index])
@@ -1009,7 +1057,9 @@ fn analyzeSolidityFrontend(
             try resolver.registerSourceReusingAnnotations(&parsed.tree, root);
         if (!registered) return false;
     }
+    var import_resolution = AnalysisProgress.start(progress, "resolving imports", source_order.len);
     for (source_order) |source_index| {
+        defer import_resolution.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         const imported = if (analyze_sources[source_index])
@@ -1022,6 +1072,7 @@ fn analyzeSolidityFrontend(
             );
         if (!imported) return false;
     }
+    _ = AnalysisProgress.start(progress, "checking declaration names", 0);
     try resolver.warnHomonymDeclarations();
 
     var no_errors = true;
@@ -1031,7 +1082,9 @@ fn analyzeSolidityFrontend(
             reporter,
             type_provider,
         );
+        var docs = AnalysisProgress.start(progress, "parsing documentation", source_order.len);
         for (source_order) |source_index| {
+            defer docs.advance();
             const parsed = @constCast(&parsed_sources[source_index]);
             const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
             if (!analyze_sources[source_index]) {
@@ -1056,7 +1109,9 @@ fn analyzeSolidityFrontend(
     }
 
     // Name resolution consumes parsed @inheritdoc tags.
+    var references = AnalysisProgress.start(progress, "resolving references", source_order.len);
     for (source_order) |source_index| {
+        defer references.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         if (!analyze_sources[source_index]) {
@@ -1082,7 +1137,9 @@ fn analyzeSolidityFrontend(
             diagnostic_start,
         );
     }
+    var declarations = AnalysisProgress.start(progress, "checking declarations", source_order.len);
     for (source_order) |source_index| {
+        defer declarations.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         if (!analyze_sources[source_index]) {
@@ -1118,7 +1175,9 @@ fn analyzeSolidityFrontend(
             reporter,
             type_provider,
         );
+        var docs = AnalysisProgress.start(progress, "checking documentation types", source_order.len);
         for (source_order) |source_index| {
+            defer docs.advance();
             const parsed = @constCast(&parsed_sources[source_index]);
             const root = parsed.tree.root orelse
                 return error.InvalidSolidityParserState;
@@ -1142,7 +1201,9 @@ fn analyzeSolidityFrontend(
             );
         }
     }
+    var contracts = AnalysisProgress.start(progress, "checking contracts", source_order.len);
     for (source_order) |source_index| {
+        defer contracts.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         if (!analyze_sources[source_index]) {
@@ -1171,7 +1232,9 @@ fn analyzeSolidityFrontend(
             diagnostic_start,
         );
     }
+    var types = AnalysisProgress.start(progress, "checking types", source_order.len);
     for (source_order) |source_index| {
+        defer types.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         if (!analyze_sources[source_index]) {
@@ -1208,7 +1271,9 @@ fn analyzeSolidityFrontend(
             reporter,
             type_provider,
         );
+        var docs = AnalysisProgress.start(progress, "resolving documentation", source_order.len);
         for (source_order) |source_index| {
+            defer docs.advance();
             const parsed = @constCast(&parsed_sources[source_index]);
             const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
             if (!analyze_sources[source_index]) {
@@ -1238,7 +1303,9 @@ fn analyzeSolidityFrontend(
             type_provider,
         );
         defer checker.deinit();
+        var expressions = AnalysisProgress.start(progress, "checking typed expressions", source_order.len);
         for (source_order) |source_index| {
+            defer expressions.advance();
             const parsed = @constCast(&parsed_sources[source_index]);
             const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
             if (!analyze_sources[source_index]) {
@@ -1269,17 +1336,21 @@ fn analyzeSolidityFrontend(
             compatibility_ids,
             parsed_sources,
             analyzed_source_order,
+            progress,
         );
         try findAndReportCyclicSolidityContractDependencies(
             allocator,
             parsed_sources,
             source_order,
             reporter,
+            progress,
         );
         if (reporter.hasErrors()) no_errors = false;
     }
-    if (no_errors and !reporter.hasErrors())
+    if (no_errors and !reporter.hasErrors()) {
+        var contracts_after_types = AnalysisProgress.start(progress, "checking typed contracts", source_order.len);
         for (source_order) |source_index| {
+            defer contracts_after_types.advance();
             const parsed = @constCast(&parsed_sources[source_index]);
             const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
             if (!analyze_sources[source_index]) {
@@ -1307,9 +1378,12 @@ fn analyzeSolidityFrontend(
                 reporter,
                 diagnostic_start,
             );
-        };
-    if (no_errors and !reporter.hasErrors())
+        }
+    }
+    if (no_errors and !reporter.hasErrors()) {
+        var immutables = AnalysisProgress.start(progress, "checking immutables", source_order.len);
         for (source_order) |source_index| {
+            defer immutables.advance();
             const root = parsed_sources[source_index].tree.root orelse
                 return error.InvalidSolidityParserState;
             for (root.payload.source_unit.nodes) |node| {
@@ -1321,11 +1395,14 @@ fn analyzeSolidityFrontend(
                 );
                 if (!(try validator.analyze())) no_errors = false;
             }
-        };
+        }
+    }
     if (no_errors and !reporter.hasErrors()) {
         var cfg = SolidityControlFlowGraph.CFG.init(allocator, reporter);
         defer cfg.deinit();
+        var flow = AnalysisProgress.start(progress, "building control flow", source_order.len);
         for (source_order) |source_index| {
+            defer flow.advance();
             const root = parsed_sources[source_index].tree.root orelse
                 return error.InvalidSolidityParserState;
             if (!(try SolidityControlFlowGraphImplementation.constructFlow(&cfg, root)))
@@ -1337,6 +1414,7 @@ fn analyzeSolidityFrontend(
                 &cfg,
             );
             defer pruner.deinit();
+            _ = AnalysisProgress.start(progress, "pruning control flow", 0);
             try pruner.run();
             var analyzer = SolidityControlFlowAnalyzer.ControlFlowAnalyzer.init(
                 allocator,
@@ -1344,11 +1422,14 @@ fn analyzeSolidityFrontend(
                 reporter,
             );
             defer analyzer.deinit();
+            _ = AnalysisProgress.start(progress, "analyzing control flow", 0);
             if (!(try analyzer.run())) no_errors = false;
         }
     }
-    if (no_errors and !reporter.hasErrors())
+    if (no_errors and !reporter.hasErrors()) {
+        var static_analysis = AnalysisProgress.start(progress, "running static analysis", source_order.len);
         for (source_order) |source_index| {
+            defer static_analysis.advance();
             const parsed = @constCast(&parsed_sources[source_index]);
             const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
             var analyzer = SolidityStaticAnalyzer.StaticAnalyzer.init(
@@ -1359,7 +1440,8 @@ fn analyzeSolidityFrontend(
             );
             defer analyzer.deinit();
             if (!(try analyzer.analyze(root))) no_errors = false;
-        };
+        }
+    }
     if (no_errors and !reporter.hasErrors()) {
         const roots = try allocator.alloc(*SolidityAST.Node, source_order.len);
         defer allocator.free(roots);
@@ -1368,6 +1450,7 @@ fn analyzeSolidityFrontend(
                 return error.InvalidSolidityParserState;
         var checker = SolidityViewPureChecker.ViewPureChecker.init(allocator, reporter);
         defer checker.deinit();
+        _ = AnalysisProgress.start(progress, "checking mutability", 0);
         if (!(try checker.check(roots))) no_errors = false;
     }
     if (no_errors and !reporter.hasErrors()) {
@@ -1375,24 +1458,38 @@ fn analyzeSolidityFrontend(
             semantic,
             source_graph,
             parsed_sources,
+            progress,
         );
+        var native_settings = settings.*;
+        const selected_settings = if (native_tests) |tests| selected: {
+            native_settings.projection.output_selection = try tests.selectArtifacts(
+                allocator,
+                type_provider,
+                parsed_sources,
+                settings.metadata,
+                progress,
+            );
+            break :selected &native_settings;
+        } else settings;
+        defer if (native_tests != null) native_settings.projection.output_selection.deinit(allocator);
         try appendSolidityFrontendArtifacts(
             artifact_allocator,
             type_provider,
             compatibility_ids,
             parsed_sources,
             source_order,
-            &settings.projection.output_selection,
+            &selected_settings.projection.output_selection,
             artifact_contracts,
+            progress,
         );
-        if (no_errors and generate_code and !(try appendSolidityViaIRArtifacts(
+        if (generate_code and (native_tests == null or selected_settings.projection.output_selection.binary_requested) and !(try appendSolidityViaIRArtifacts(
             allocator,
             artifact_allocator,
             type_provider,
             compatibility_ids,
             parsed_sources,
             source_order,
-            settings,
+            selected_settings,
             source_indices,
             parsed_source_index,
             source_graph,
@@ -1407,19 +1504,139 @@ fn analyzeSolidityFrontend(
             parallel_allocator,
             object_optimizer,
             backend_cache,
+            native_tests,
         ))) no_errors = false;
     }
     return no_errors and !reporter.hasErrors();
 }
 
+/// The test catalog uses metadata solely to match the IPFS digest in
+/// deployed bytecode. Native test responses can store the digest directly.
+fn compactNativeTestMetadata(
+    scratch: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    contracts: *Json,
+) !void {
+    for (contracts.object.values()) |*source| {
+        for (source.object.values()) |*contract| {
+            const metadata = contract.object.get("metadata") orelse continue;
+            if (metadata != .string) return error.InvalidSolidityParserState;
+            if (metadata.string.len == 0) continue;
+            const digest = try IpfsHash.ipfsHash(scratch, metadata.string);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            _ = contract.object.orderedRemove("metadata");
+            try contract.object.put(allocator, "metadataIpfs", try ownedString(allocator, &hex));
+        }
+    }
+}
+
+const NativeTestOutput = struct {
+    roots: *const std.json.ObjectMap,
+    selection: StandardJson.NativeTestSelection,
+
+    fn isTestOrScriptHarness(self: NativeTestOutput, contract: *const SolidityAST.Node) !bool {
+        const source = contract.location.source_name orelse return error.InvalidSolidityParserState;
+        const discovered = self.roots.contains(source) or self.selection.filtered_sources.contains(source);
+        for (try SolidityASTBehavior.contractHierarchy(contract)) |base| {
+            for (base.payload.contract_definition.sub_nodes) |member| {
+                if (!member.isPartOfExternalInterface()) continue;
+                const name = (member.declarationConst() orelse return error.InvalidSolidityParserState).name;
+                if (discovered and StandardJson.NativeTestSelection.isTest(name)) return true;
+                if (member.nodeKind() == .variable_declaration and
+                    (std.mem.eql(u8, name, "IS_TEST") or std.mem.eql(u8, name, "IS_SCRIPT")))
+                {
+                    const value = member.payload.variable_declaration.value orelse continue;
+                    if (value.nodeKind() == .literal and value.payload.literal.token == .TrueLiteral) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn selectArtifacts(
+        self: NativeTestOutput,
+        allocator: std.mem.Allocator,
+        type_provider: *SolidityTypeProvider.TypeProvider,
+        parsed_sources: []const SolidityParser.ParseResult,
+        metadata: CompilationOptionsModule.MetadataOptions,
+        progress: ?StandardJson.ProgressReporter,
+    ) !OutputSelection {
+        var output: OutputSelection = .{ .was_specified = true };
+        errdefer output.deinit(allocator);
+        var catalog = false;
+        var pass = AnalysisProgress.start(progress, "selecting test suites", parsed_sources.len);
+        for (parsed_sources) |*parsed| {
+            defer pass.advance();
+            if (!self.roots.contains(parsed.tree.source_name)) continue;
+            const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
+            for (root.payload.source_unit.nodes) |node| {
+                if (node.nodeKind() != .contract_definition) continue;
+                const definition = node.payload.contract_definition;
+                if (definition.abstract or definition.contract_kind == .Interface) continue;
+                const name = definition.declaration.name;
+                if (!try StandardJson.NativeTestSelection.matchesContract(self.selection.match_contract, allocator, parsed.tree.source_name, name))
+                    continue;
+                if (!try self.selectSuite(allocator, type_provider, node, &catalog)) continue;
+                for ([_][]const u8{ "abi", "userdoc", "evm.methodIdentifiers", "evm.bytecode.object", "evm.bytecode.linkReferences" }) |artifact|
+                    try output.add(allocator, parsed.tree.source_name, name, artifact);
+            }
+        }
+        if (catalog) {
+            for ([_][]const u8{ "abi", "evm.methodIdentifiers", "metadata" }) |artifact|
+                try output.add(allocator, "*", "*", artifact);
+            // Include every eligible runtime identity when CBOR cannot identify
+            // a deployment. Equal code can match multiple distinct artifacts.
+            if (metadata.hash != .ipfs or !metadata.append_cbor)
+                for ([_][]const u8{ "evm.deployedBytecode.object", "evm.deployedBytecode.immutableReferences", "evm.deployedBytecode.linkReferences" }) |artifact|
+                    try output.add(allocator, "*", "*", artifact);
+        }
+        return output;
+    }
+
+    fn selectSuite(
+        self: NativeTestOutput,
+        allocator: std.mem.Allocator,
+        type_provider: *SolidityTypeProvider.TypeProvider,
+        contract: *const SolidityAST.Node,
+        catalog: *bool,
+    ) !bool {
+        const functions = try SolidityASTBehavior.contractInterfaceFunctionsAlloc(type_provider, allocator, contract, true);
+        defer allocator.free(functions);
+        var selected = false;
+        for (functions) |entry| {
+            if (entry.function_type.payload != .Function) return error.InvalidSolidityParserState;
+            const function = entry.function_type.payload.Function;
+            const declaration = function.declaration orelse return error.InvalidSolidityParserState;
+            const name = (declaration.declarationConst() orelse return error.InvalidSolidityParserState).name;
+            if (!StandardJson.NativeTestSelection.isTest(name)) continue;
+            if (self.selection.match_test) |filter| {
+                const signature = try SolidityTypeBehavior.externalSignatureAlloc(type_provider, allocator, function);
+                defer allocator.free(signature);
+                if (!StandardJson.NativeTestSelection.matchesSignature(filter, signature)) continue;
+            }
+            selected = true;
+            if (self.selection.invariants_enabled and function.parameter_types.len == 0 and
+                StandardJson.NativeTestSelection.isInvariant(name))
+            {
+                catalog.* = true;
+            }
+            if (catalog.* or !self.selection.invariants_enabled) break;
+        }
+        return selected;
+    }
+};
+
 fn collectSemanticDependencyMasks(
     semantic: *SemanticRevision,
     source_graph: *const SourceGraph,
     parsed_sources: []const SolidityParser.ParseResult,
+    progress: ?StandardJson.ProgressReporter,
 ) !void {
     var marker = try semantic.initializeDependencyMasks(source_graph);
     defer marker.deinit();
+    var pass = AnalysisProgress.start(progress, "recording dependencies", parsed_sources.len);
     for (parsed_sources) |*parsed| {
+        defer pass.advance();
         const importer = parsed.tree.source_id;
         for (parsed.tree.nodesInCreationOrder()) |node| {
             const annotation = SolidityAnnotations.annotationConst(node) orelse continue;
@@ -1686,8 +1903,11 @@ fn appendSolidityFrontendArtifacts(
     source_order: []const usize,
     output_selection: *const OutputSelection,
     contracts_output: *Json,
+    progress: ?StandardJson.ProgressReporter,
 ) !void {
+    var pass = AnalysisProgress.start(progress, "collecting frontend artifacts", source_order.len);
     for (source_order) |source_index| {
+        defer pass.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         var source_contracts: Json = .{ .object = .empty };
@@ -1853,6 +2073,18 @@ fn solidityMethodIdentifiers(
     return result;
 }
 
+fn reportContractSize(
+    allocator: std.mem.Allocator,
+    reporter: *Diagnostics.ErrorReporter,
+    settings: *const CompilationOptions,
+    native_tests: ?NativeTestOutput,
+    contract: *const SolidityAST.Node,
+    sizes: CodeSizeDiagnostics.Sizes,
+) !void {
+    if (native_tests) |tests| if (try tests.isTestOrScriptHarness(contract)) return;
+    try CodeSizeDiagnostics.report(allocator, reporter, contract.location, settings.frontend.evm_version, settings.frontend.solc_version, "Contract", sizes);
+}
+
 fn appendSolidityViaIRArtifacts(
     scratch_allocator: std.mem.Allocator,
     allocator: std.mem.Allocator,
@@ -1875,7 +2107,9 @@ fn appendSolidityViaIRArtifacts(
     parallel_allocator: std.mem.Allocator,
     object_optimizer: *ObjectOptimizer,
     backend_cache: ?*BackendArtifactCache,
+    native_tests: ?NativeTestOutput,
 ) !bool {
+    const artifact_sink = if (native_tests) |tests| tests.selection.artifact_sink else null;
     var via_ir_probe = ProfilerModule.OptionalProbe.init(profiler, "Solidity via-IR artifacts");
     defer via_ir_probe.deinit();
     const assembly_source_codes = try scratch_allocator.alloc(
@@ -2002,6 +2236,7 @@ fn appendSolidityViaIRArtifacts(
             contract_count,
             object_optimizer,
             backend_cache,
+            native_tests,
         ) catch |err| {
             if (err == error.StackTooDeep)
                 try completeSolidityMetadata(allocator, scratch_allocator, type_provider, compatibility_ids, parsed_sources, source_order, &settings.projection.output_selection, metadata_sources, metadata_options, contracts_output);
@@ -2342,7 +2577,7 @@ fn appendSolidityViaIRArtifacts(
             };
             defer assembly_pair.deinit();
             if (wants_bytecode or wants_assembly or wants_legacy_assembly or wants_gas_estimates)
-                try CodeSizeDiagnostics.report(scratch_allocator, reporter, contract.location, settings.frontend.evm_version, settings.frontend.solc_version, "Contract", .{
+                try reportContractSize(scratch_allocator, reporter, settings, native_tests, contract, .{
                     .creation = assembly_pair.creation.bytecode.?.bytecode.items.len,
                     .deployed = assembly_pair.deployed.bytecode.?.bytecode.items.len,
                 });
@@ -2427,9 +2662,23 @@ fn appendSolidityViaIRArtifacts(
                     .{ .string = try stack.printAlloc(allocator) },
                 );
             }
+            if (artifact_sink) |sink| publishNativeSuite(sink, parsed.tree.source_name, contract_name, contract_output, contract_output);
         }
     }
     return true;
+}
+
+fn publishNativeSuite(sink: StandardJson.NativeTestArtifactSink, source: []const u8, name: []const u8, frontend: *const Json, backend: *const Json) void {
+    const bytecode = objectMember(objectMember(backend, "evm") orelse return, "bytecode") orelse return;
+    if ((jsonString(objectMember(bytecode, "object") orelse return) orelse return).len == 0) return;
+    sink.ready(sink.context, .{
+        .source = source,
+        .name = name,
+        .abi = (objectMember(frontend, "abi") orelse return).*,
+        .userdoc = (objectMember(frontend, "userdoc") orelse return).*,
+        .method_identifiers = (objectMember(objectMember(frontend, "evm") orelse return, "methodIdentifiers") orelse return).*,
+        .bytecode = bytecode.*,
+    });
 }
 
 /// Complete only requested metadata after a stack exception. Successful builds
@@ -2532,18 +2781,14 @@ const ParallelProgress = struct {
     reporter: ?StandardJson.ProgressReporter,
     completed_items: usize = 0,
     total_items: usize,
+    active_workers: usize = 1,
     mutex: std.Io.Mutex = .init,
 
     fn reportCurrent(self: *ParallelProgress, item_name: []const u8) void {
         const reporter = self.reporter orelse return;
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
-        reporter.report(.{
-            .stage = .generating_contracts,
-            .completed_items = self.completed_items,
-            .estimated_total_items = self.total_items,
-            .item_name = item_name,
-        });
+        self.report(reporter, item_name);
     }
 
     fn complete(self: *ParallelProgress, item_name: []const u8) void {
@@ -2551,11 +2796,24 @@ const ParallelProgress = struct {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         self.completed_items += 1;
+        self.report(reporter, item_name);
+    }
+
+    fn worker(self: *ParallelProgress, item_name: []const u8, active: bool) void {
+        const reporter = self.reporter orelse return;
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        if (active) self.active_workers += 1 else self.active_workers -= 1;
+        self.report(reporter, item_name);
+    }
+
+    fn report(self: *const ParallelProgress, reporter: StandardJson.ProgressReporter, item_name: []const u8) void {
         reporter.report(.{
             .stage = .generating_contracts,
             .completed_items = self.completed_items,
             .estimated_total_items = self.total_items,
             .item_name = item_name,
+            .active_workers = self.active_workers,
         });
     }
 };
@@ -2673,6 +2931,8 @@ const ParallelViaIRJob = struct {
     progress: *ParallelProgress,
     object_optimizer: *ObjectOptimizer,
     backend_cache: ?*BackendArtifactCache,
+    artifact_sink: ?StandardJson.NativeTestArtifactSink,
+    frontend_artifact: ?*const Json = null,
     failure: ?ParallelViaIRFailure = null,
 
     fn run(self: *ParallelViaIRJob, scratch_allocator: std.mem.Allocator) !void {
@@ -2839,6 +3099,8 @@ const ParallelViaIRJob = struct {
                 .{ .string = try stack.printAlloc(artifact_allocator) },
             );
         }
+        if (self.artifact_sink) |sink| if (self.frontend_artifact) |frontend|
+            publishNativeSuite(sink, self.source_name, self.contract_name, frontend, &self.output);
     }
 };
 
@@ -2906,11 +3168,13 @@ fn parallelViaIRRequests(
     };
 }
 
-fn runParallelViaIRJob(job: *ParallelViaIRJob) void {
+fn runParallelViaIRJob(job: *ParallelViaIRJob, background: bool) void {
     // The producer joins every job before returning, keeping this immutable
     // ancestry alive through cache diagnostics and the completion callback.
     const activation = CompilationScope.activate(job.compilation_scope);
     defer activation.deinit();
+    if (background) job.progress.worker(job.contract_name, true);
+    defer if (background) job.progress.worker(job.contract_name, false);
     defer job.progress.complete(job.contract_name);
     var scratch_arena = std.heap.ArenaAllocator.init(job.parallel_allocator);
     defer scratch_arena.deinit();
@@ -2956,8 +3220,9 @@ const PreparedBackendJobs = struct {
     }
 
     fn run(self: *PreparedBackendJobs) void {
+        const background = std.Thread.getCurrentId() != self.producer_thread;
         while (self.claim()) |job| {
-            if (job.ir != null) runParallelViaIRJob(job);
+            if (job.ir != null) runParallelViaIRJob(job, background);
         }
     }
 };
@@ -3010,7 +3275,9 @@ fn appendSolidityViaIRArtifactsParallel(
     contract_count: usize,
     object_optimizer: *ObjectOptimizer,
     backend_cache: ?*BackendArtifactCache,
+    native_tests: ?NativeTestOutput,
 ) !?bool {
+    const artifact_sink = if (native_tests) |tests| tests.selection.artifact_sink else null;
     var selected_count: usize = 0;
     var backend_job_count: usize = 0;
     for (source_order) |source_index| {
@@ -3086,6 +3353,12 @@ fn appendSolidityViaIRArtifactsParallel(
                     .progress = &parallel_progress,
                     .object_optimizer = object_optimizer,
                     .backend_cache = backend_cache,
+                    .artifact_sink = artifact_sink,
+                    // The frontend artifact maps stay immutable until all workers have joined.
+                    .frontend_artifact = if (artifact_sink != null) frontend: {
+                        const source = objectMember(contracts_output, parsed.tree.source_name) orelse break :frontend null;
+                        break :frontend objectMember(source, contract_name);
+                    } else null,
                 };
                 // Diagnostics may return false without an error. Keep local
                 // ownership until the job list takes over on every exit path.
@@ -3262,6 +3535,7 @@ fn appendSolidityViaIRArtifactsParallel(
     prepared.ready.store(jobs.items.len, .release);
     group.async(PreparedBackendJobs.run, .{&prepared});
     prepared.run();
+    parallel_progress.worker("", false);
     try group.await();
 
     for (jobs.items) |*job| {
@@ -3315,7 +3589,7 @@ fn appendSolidityViaIRArtifactsParallel(
 
     for (jobs.items) |*job| {
         if (job.bytecode_sizes) |sizes|
-            try CodeSizeDiagnostics.report(scratch_allocator, reporter, job.contract.location, settings.frontend.evm_version, settings.frontend.solc_version, "Contract", sizes);
+            try reportContractSize(scratch_allocator, reporter, settings, native_tests, job.contract, sizes);
         try artifact_arenas.append(scratch_allocator, job.artifact_arena);
         job.artifact_arena_transferred = true;
         const contract_output = try ensureArtifactContract(
@@ -3635,6 +3909,7 @@ fn createAndAssignSolidityCallGraphs(
     compatibility_ids: CompatibilityIdResolver,
     parsed_sources: []SolidityParser.ParseResult,
     source_order: []const usize,
+    progress: ?StandardJson.ProgressReporter,
 ) !void {
     var contract_count: usize = 0;
     for (source_order) |source_index| {
@@ -3650,7 +3925,9 @@ fn createAndAssignSolidityCallGraphs(
         contract_count,
     );
 
+    var pass = AnalysisProgress.start(progress, "building call graphs", source_order.len);
     for (source_order) |source_index| {
+        defer pass.advance();
         const parsed = @constCast(&parsed_sources[source_index]);
         const root = parsed.tree.root orelse return error.InvalidSolidityParserState;
         for (root.payload.source_unit.nodes) |node| {
@@ -3841,11 +4118,14 @@ fn findAndReportCyclicSolidityContractDependencies(
     parsed_sources: []const SolidityParser.ParseResult,
     source_order: []const usize,
     reporter: *Diagnostics.ErrorReporter,
+    progress: ?StandardJson.ProgressReporter,
 ) !void {
     var reported_references = std.AutoHashMap(*const SolidityAST.Node, void).init(allocator);
     defer reported_references.deinit();
 
+    var pass = AnalysisProgress.start(progress, "checking contract dependencies", source_order.len);
     for (source_order) |source_index| {
+        defer pass.advance();
         const root = parsed_sources[source_index].tree.root orelse
             return error.InvalidSolidityParserState;
         for (root.payload.source_unit.nodes) |contract| {

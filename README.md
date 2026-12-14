@@ -77,10 +77,10 @@ compatibility target. See the [changelog](CHANGELOG.md) for release history.
 
 ```console
 $ oksolc version
-oksolc 0.2.5 (Solidity 0.8.39)
+oksolc 0.3.0 (Solidity 0.8.39)
 $ oksolc --version
 oksolc, a solidity compiler commandline interface
-Version: 0.8.39+oksolc.0.2.5
+Version: 0.8.39+oksolc.0.3.0
 ```
 
 `oksolc version --json` returns `version` (the product version),
@@ -134,6 +134,7 @@ same revision. Standard JSON and C ABI callers need no migration.
 ## Requirements
 
 - Zig `0.17.1`
+- [okevm](https://github.com/okcontract/okevm) 0.1.0 for the native Solidity test runner
 - TypeScript `7.0.2` (`tsc`) and Bun `1.4.5` only for the optional web browser
 - libc and a working C toolchain
 - Clang with ASan/UBSan runtimes for `fuzz-json-adapter` and `fuzz` (limited to
@@ -185,7 +186,9 @@ the pinned browser tools and opt in:
 zig build -Doptimize=ReleaseFast -Dbrowser=true
 ```
 
-Distribution builds can strip debug information and select a target:
+Release builds strip debug information from `oksolc` and `libsolc` by default.
+Use `-Dstrip=false` to keep symbols for debugging. For distribution, select a
+target and keep stripping enabled.
 
 ```sh
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast -Dstrip=true \
@@ -252,6 +255,52 @@ To enable parallel compilation for the project, add an `oksolc.toml` alongside
 parallel = true
 jobs = 4
 ```
+
+## Run Solidity tests
+
+The CLI includes `oksolc test` when it finds [okevm](https://github.com/okcontract/okevm)
+at `../okevm`. Use `-Dokevm=true` to require the engine or `-Dokevm=false` for a
+compiler-only build. From the oksolc checkout, clone the engine once and build
+the CLI.
+
+```sh
+git clone https://github.com/okcontract/okevm ../okevm
+zig build build-cli -Dokevm=true -Doptimize=fast
+./zig-out/bin/oksolc test --base-path /path/to/solidity-project
+```
+
+With `oksolc` on your `PATH`, run these commands from a Solidity project.
+
+```sh
+oksolc test
+oksolc test --match-contract Vault --match-test testDeposit --json
+oksolc test --rerun-failed
+```
+
+The runner reads the active Foundry profile, discovers Solidity suites under
+the configured test directory (default `test/`), and runs unit tests, fuzz
+tests and invariant campaigns. To select another project or a specific source,
+use `--base-path PATH` or pass a source file. See `oksolc test --help` for
+campaign limits, seeds, filters, and worker settings.
+
+For RPC-backed tests, define an endpoint alias in `foundry.toml`.
+
+```toml
+[rpc_endpoints]
+mainnet = "${MAINNET_RPC_URL}"
+```
+
+A Solidity fixture can call `vm.createSelectFork("mainnet", blockNumber)`.
+Pass the endpoint explicitly with
+`oksolc test --test-env "MAINNET_RPC_URL=$MAINNET_RPC_URL"`. The default
+verifies account and storage proofs against the selected block. Use
+`--trust-fork-rpc` to read historical state directly from a trusted provider.
+The `oksolc test --fork` option selects EVM execution rules.
+
+Run `zig build native-test-smoke -Doptimize=fast` to check the runner. To test
+both RPC modes locally with Anvil, run
+`zig build test-forks -Doksolc-bin=/absolute/path/to/oksolc` from the engine
+checkout.
 
 ## Install project libraries
 

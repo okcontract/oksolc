@@ -284,6 +284,7 @@ pub const ReportError = std.mem.Allocator.Error || error{FatalDiagnostic};
 pub const ErrorReporter = struct {
     allocator: std.mem.Allocator,
     diagnostic_list: std.ArrayList(Diagnostic) = .empty,
+    ignored_warning_sources: std.array_hash_map.String(void) = .empty,
     error_count: u32 = 0,
     warning_count: u32 = 0,
     info_count: u32 = 0,
@@ -299,6 +300,7 @@ pub const ErrorReporter = struct {
     pub fn deinit(self: *ErrorReporter) void {
         for (self.diagnostic_list.items) |*diagnostic| diagnostic.deinit();
         self.diagnostic_list.deinit(self.allocator);
+        self.ignored_warning_sources.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -384,8 +386,14 @@ pub const ErrorReporter = struct {
         secondary: ?*const SecondarySourceLocation,
         description: []const u8,
     ) ReportError!void {
+        if (error_type == .Warning and self.ignoresWarning(location)) return;
         if (try self.checkForExcessiveErrors(error_type)) return;
         try self.appendOne(error_id, error_type, location, secondary, description);
+    }
+
+    fn ignoresWarning(self: *const ErrorReporter, location: SourceLocation) bool {
+        const source = location.source_name orelse return false;
+        return self.ignored_warning_sources.count() != 0 and self.ignored_warning_sources.contains(source);
     }
 
     pub fn warning(
@@ -406,6 +414,7 @@ pub const ErrorReporter = struct {
         location: SourceLocation,
         description: []const u8,
     ) std.mem.Allocator.Error!bool {
+        if (self.ignoresWarning(location)) return true;
         if (self.warning_count >= max_warnings_allowed) return false;
         try self.appendOne(error_id, .Warning, location, null, description);
         self.warning_count += 1;

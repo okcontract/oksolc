@@ -4,10 +4,11 @@
 
 .{
     .name = .solidity_zig,
-    .version = "0.2.5",
+    .version = "0.3.0",
     .fingerprint = 0x532998ed66b1991d, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        .okevm = .{ .path = "../okevm", .lazy = true },
         .httpz = .{
             .lazy = true,
             .url = "https://github.com/karlseguin/http.zig/archive/faffd9f4cf6e0ea0a63428a52d8762dfd55d7c7f.tar.gz",

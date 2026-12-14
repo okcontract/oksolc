@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0
+// Copyright (C) 2026 OKcontract Pte. Ltd.
+
+const std = @import("std");
+const toml = @import("toml");
+const MetadataHash = @import("input.zig").MetadataHash;
+const SolcVersion = @import("solidity").SolcVersion;
+
+pub const config_filename = "foundry.toml";
+const default_code_size_limit = std.math.maxInt(usize);
+
+pub const Settings = struct {
+    pub const Endpoints = std.StringHashMapUnmanaged([]const u8);
+    rpc_endpoints: Endpoints = .empty,
+    test_dir: ?[]const u8 = null,
+    ignored_warnings_from: []const []const u8 = &.{},
+    metadata_hash: ?MetadataHash = null,
+    cbor_metadata: ?bool = null,
+    evm_version: ?[]const u8 = null,
+    solc_version: ?SolcVersion = null,
+    optimizer_runs: ?u32 = null,
+    code_size_limit: usize = default_code_size_limit,
+    allow_internal_expect_revert: ?bool = null,
+    isolate: ?bool = null,
+
+    fuzz_runs: ?u32 = null,
+    invariant_runs: ?u32 = null,
+    invariant_depth: ?u32 = null,
+    invariant_fail_on_revert: ?bool = null,
+
+    /// Strings are owned by the command's discovery arena.
+    pub fn load(allocator: std.mem.Allocator, io: std.Io, root: []const u8, profile: []const u8) !Settings {
+        const path = try std.Io.Dir.path.join(allocator, &.{ root, config_filename });
+        const contents = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return .{},
+            else => return err,
+        };
+        return parse(allocator, contents, profile, root);
+    }
+
+    fn parse(allocator: std.mem.Allocator, contents: []const u8, profile: []const u8, project_root: []const u8) !Settings {
+        var parser = toml.Parser(toml.Table).init(allocator);
+        defer parser.deinit();
+        var parsed = parser.parseString(contents) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidFoundryTestConfig,
+        };
+        defer parsed.deinit();
+        const root = &parsed.value;
+        const profiles = child(root, "profile");
+        const entry: Entries = .{ .tables = .{ child(profiles, profile), child(profiles, "default"), root } };
+        const fuzz = try entry.section("fuzz");
+        const invariant = try entry.section("invariant");
+        var endpoints: Endpoints = .empty;
+        errdefer endpoints.deinit(allocator);
+        if (child(root, "rpc_endpoints")) |table| {
+            var it = table.iterator();
+            while (it.next()) |pair| {
+                if (pair.value_ptr.* != .string) return error.InvalidFoundryTestConfig;
+                try endpoints.put(allocator, try allocator.dupe(u8, pair.key_ptr.*), try allocator.dupe(u8, pair.value_ptr.string));
+            }
+        }
+        return .{
+            .rpc_endpoints = endpoints,
+            .test_dir = if (try entry.string("test")) |dir| try allocator.dupe(u8, dir) else null,
+            .ignored_warnings_from = try entry.paths(allocator, "ignored_warnings_from", project_root),
+            .metadata_hash = if (try entry.string("bytecode_hash")) |hash| try parseMetadataHash(hash) else null,
+            .cbor_metadata = try entry.boolean("cbor_metadata"),
+            .evm_version = if (try entry.string("evm_version")) |target| try allocator.dupe(u8, target) else null,
+            // Foundry can name an external compiler executable or a version
+            // the integrated compiler cannot target. CLI flags can pin it.
+            .solc_version = if (try entry.string("solc") orelse try entry.string("solc_version")) |version|
+                SolcVersion.parse(version)
+            else
+                null,
+            .optimizer_runs = try entry.unsigned(u32, "optimizer_runs"),
+            .code_size_limit = try entry.unsigned(usize, "code_size_limit") orelse default_code_size_limit,
+            .fuzz_runs = try fuzz.unsigned(u32, "runs"),
+            .invariant_runs = try invariant.unsigned(u32, "runs"),
+            .invariant_depth = try invariant.unsigned(u32, "depth"),
+            .invariant_fail_on_revert = try invariant.boolean("fail_on_revert"),
+            .allow_internal_expect_revert = try entry.boolean("allow_internal_expect_revert"),
+            .isolate = try entry.boolean("isolate"),
+        };
+    }
+};
+
+pub fn inlineBool(notice: []const u8, profile: []const u8, comptime name: []const u8) ?bool {
+    var directives = std.mem.splitSequence(u8, notice, "forge-config:");
+    _ = directives.next();
+    var selected: ?bool = null;
+    var fallback: ?bool = null;
+    while (directives.next()) |directive| {
+        var tokens = std.mem.tokenizeAny(u8, directive, " \t\r\n=");
+        const key = tokens.next() orelse continue;
+        const configured_profile = std.mem.cutSuffix(u8, key, "." ++ name) orelse continue;
+        const value = tokens.next() orelse continue;
+        const enabled = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else continue;
+        if (std.mem.eql(u8, configured_profile, profile)) {
+            selected = enabled;
+        } else if (std.mem.eql(u8, configured_profile, "default")) {
+            fallback = enabled;
+        }
+    }
+    return selected orelse fallback;
+}
+
+pub fn parseMetadataHash(value: []const u8) !MetadataHash {
+    return std.meta.stringToEnum(MetadataHash, value) orelse error.InvalidTestMetadataHash;
+}
+
+pub fn isolationMode(enable: bool, disable: bool, environment: ?[]const u8, configured: ?bool) !bool {
+    if (enable and disable) return error.ConflictingIsolationOptions;
+    if (enable or disable) return enable;
+    if (environment) |value| {
+        if (std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1")) return true;
+        if (std.ascii.eqlIgnoreCase(value, "false") or std.mem.eql(u8, value, "0")) return false;
+        return error.InvalidIsolationSetting;
+    }
+    return configured orelse true;
+}
+
+test "transaction isolation honors flags, environment, profiles and inline settings" {
+    const expect = std.testing.expect;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = try Settings.parse(arena.allocator(), "[profile.default]\nisolate = true\n[profile.ci]\nisolate = false\n", "ci", ".");
+    try expect(try isolationMode(false, false, null, null));
+    try expect(!try isolationMode(false, false, null, config.isolate));
+    try expect(try isolationMode(false, false, "true", config.isolate));
+    try expect(!try isolationMode(false, true, "true", true));
+    try std.testing.expectError(error.InvalidIsolationSetting, isolationMode(false, false, "maybe", null));
+    try std.testing.expectError(error.ConflictingIsolationOptions, isolationMode(true, true, null, null));
+    try expect(!inlineBool("forge-config: default.isolate = true forge-config: ci.isolate = false", "ci", "isolate").?);
+}
+
+fn child(table: ?*const toml.Table, name: []const u8) ?*const toml.Table {
+    const value = (table orelse return null).get(name) orelse return null;
+    return if (value == .table) value.table else null;
+}
+
+const Entries = struct {
+    // Foundry overlays the selected profile on default and top-level settings.
+    tables: [3]?*const toml.Table,
+
+    fn section(self: Entries, name: []const u8) !Entries {
+        var result: Entries = .{ .tables = @splat(null) };
+        for (self.tables, &result.tables) |parent, *slot| {
+            const value = (parent orelse continue).get(name) orelse continue;
+            if (value != .table) return error.InvalidFoundryTestConfig;
+            slot.* = value.table;
+        }
+        return result;
+    }
+
+    fn get(self: Entries, name: []const u8) ?toml.Value {
+        for (self.tables) |table| {
+            if ((table orelse continue).get(name)) |value| return value;
+        }
+        return null;
+    }
+
+    fn unsigned(self: Entries, comptime T: type, name: []const u8) !?T {
+        const value = self.get(name) orelse return null;
+        if (value != .integer) return error.InvalidFoundryTestConfig;
+        return std.math.cast(T, value.integer) orelse error.InvalidFoundryTestConfig;
+    }
+
+    fn string(self: Entries, name: []const u8) !?[]const u8 {
+        const value = self.get(name) orelse return null;
+        return if (value == .string) value.string else error.InvalidFoundryTestConfig;
+    }
+
+    fn paths(self: Entries, arena: std.mem.Allocator, name: []const u8, root: []const u8) ![]const []const u8 {
+        const value = self.get(name) orelse return &.{};
+        if (value != .array) return error.InvalidFoundryTestConfig;
+        const paths_list = try arena.alloc([]const u8, value.array.items.len);
+        for (value.array.items, paths_list) |item, *path| {
+            if (item != .string) return error.InvalidFoundryTestConfig;
+            path.* = try std.Io.Dir.path.resolveAlloc(arena, &.{ root, item.string });
+        }
+        return paths_list;
+    }
+
+    fn boolean(self: Entries, name: []const u8) !?bool {
+        const value = self.get(name) orelse return null;
+        return if (value == .boolean) value.boolean else error.InvalidFoundryTestConfig;
+    }
+};
+
+test "native tests use compiler settings and discovery path from the default Foundry profile" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const settings = try Settings.parse(arena.allocator(),
+        \\test = "tests"
+        \\[profile.default]
+        \\test = "src/test"
+        \\bytecode_hash = "none"
+        \\solc = "0.8.36"
+        \\cbor_metadata = true
+        \\evm_version = "cancun"
+        \\optimizer_runs = 254
+        \\[profile.production]
+        \\bytecode_hash = "ipfs"
+    , "default", ".");
+    try std.testing.expectEqualStrings("src/test", settings.test_dir.?);
+    try std.testing.expectEqual(.none, settings.metadata_hash.?);
+    try std.testing.expect(settings.cbor_metadata.?);
+    try std.testing.expectEqualStrings("cancun", settings.evm_version.?);
+    try std.testing.expectEqual(@as(u32, 254), settings.optimizer_runs.?);
+    try std.testing.expectEqual(SolcVersion.parse("0.8.36").?, settings.solc_version.?);
+}
+
+test "invariant settings merge by key and validate counts and flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config =
+        \\[invariant]
+        \\runs = 5
+        \\depth = 2
+        \\fail_on_revert = true
+        \\[profile.default.invariant]
+        \\runs = 3
+        \\[profile.ci.invariant]
+        \\depth = 7
+        \\fail_on_revert = false
+    ;
+    const defaults = try Settings.parse(arena.allocator(), config, "default", ".");
+    try std.testing.expectEqual(@as(u32, 3), defaults.invariant_runs.?);
+    try std.testing.expectEqual(@as(u32, 2), defaults.invariant_depth.?);
+    try std.testing.expect(defaults.invariant_fail_on_revert.?);
+    const ci = try Settings.parse(arena.allocator(), config, "ci", ".");
+    try std.testing.expectEqual(@as(u32, 3), ci.invariant_runs.?);
+    try std.testing.expectEqual(@as(u32, 7), ci.invariant_depth.?);
+    try std.testing.expect(!ci.invariant_fail_on_revert.?);
+    for ([_][]const u8{ "depth = -1", "runs = 4294967296", "fail_on_revert = 1" }) |invalid| {
+        const contents = try arena.allocator().print("[invariant]\n{s}", .{invalid});
+        try std.testing.expectError(error.InvalidFoundryTestConfig, Settings.parse(arena.allocator(), contents, "default", "."));
+    }
+}
+
+test "fuzz runs inherit from the default profile and allow a profile override" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = "[profile.default.fuzz]\nruns = 7\n[profile.ci.fuzz]\nruns = 512\n";
+    for ([_][]const u8{ "default", "ci", "other" }, [_]u32{ 7, 512, 7 }) |profile, expected| {
+        const settings = try Settings.parse(arena.allocator(), config, profile, ".");
+        try std.testing.expectEqual(expected, settings.fuzz_runs.?);
+    }
+}

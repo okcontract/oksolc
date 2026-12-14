@@ -34,11 +34,24 @@ pub fn build(b: *std.Build) !void {
         "browser",
         "Include the web browser (requires Bun and TypeScript)",
     ) orelse false;
-    const strip_cli = b.option(
+    const okevm_enabled = b.option(bool, "okevm", "Include okevm for native Solidity tests") orelse detect: {
+        const manifest = package.dependencies.okevm.path ++ "/build.zig.zon";
+        const path = try b.root.join(b.allocator, manifest);
+        path.root_dir.handle.access(b.graph.io, path.sub_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                b.dependOnDirectoryContents(b.path(".."));
+                break :detect false;
+            },
+            else => return err,
+        };
+        b.dependOnFileMetadata(b.path(manifest));
+        break :detect true;
+    };
+    const strip_binaries = b.option(
         bool,
         "strip",
-        "Strip debug information from the oksolc executable",
-    ) orelse false;
+        "Strip debug information from oksolc and libsolc (default for release builds)",
+    ) orelse (optimize != .debug);
     const benchmark_runs = b.option(
         u32,
         "benchmark-runs",
@@ -181,7 +194,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{.{ .name = "c", .module = sqlite_c_module }},
     });
 
-    const compiler_module = b.createModule(.{
+    const compiler_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/compiler.zig"),
         .target = target,
         .optimize = optimize,
@@ -194,13 +207,18 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "zqlite", .module = zqlite_module },
             .{ .name = "yyjson_adapter_c", .module = translated_yyjson_adapter.mod },
         },
-    });
-    CompilerNative.link(b, compiler_module, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{});
+    };
+    // Set stripping on artifact roots only. Zig 0.17.1 can crash when an
+    // unstripped test or helper imports a module with stripping forced on.
+    const compiler_module = b.createModule(compiler_options);
+    const libsolc_module = b.createModule(compiler_options);
+    libsolc_module.strip = strip_binaries;
+    CompilerNative.link(b, &.{ libsolc_module, compiler_module }, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{});
 
     const libsolc_library = b.addLibrary(.{
         .name = "solc",
         .linkage = .dynamic,
-        .root_module = compiler_module,
+        .root_module = libsolc_module,
     });
     libsolc_library.installHeader(b.path("include/libsolc.h"), "libsolc.h");
     const libsolc_identity_validation = addCompilerBuildIdentityValidation(
@@ -233,11 +251,12 @@ pub fn build(b: *std.Build) !void {
     });
     const cli_options = b.addOptions();
     cli_options.addOption(bool, "browser_enabled", browser_enabled);
+    cli_options.addOption(bool, "native_tests_enabled", okevm_enabled);
     const cli_module = b.createModule(.{
         .root_source_file = b.path("src/cli/main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = strip_cli,
+        .strip = strip_binaries,
         .imports = &.{
             .{ .name = "clap", .module = clap_dependency.module("clap") },
             .{ .name = "solidity", .module = solidity_module },
@@ -246,14 +265,21 @@ pub fn build(b: *std.Build) !void {
         },
     });
     cli_module.addOptions("cli_options", cli_options);
+    if (okevm_enabled) {
+        const engine = try b.dependencyLazy("okevm", .{ .target = target, .optimize = optimize });
+        cli_module.addImport("okevm", engine.module("evm"));
+    }
     if (browser_enabled) {
         const httpz_dependency = try b.dependencyLazy("httpz", .{ .target = target, .optimize = optimize });
         cli_module.addImport("httpz", httpz_dependency.module("httpz"));
     }
     @import("build_support/browser.zig").build(b, if (browser_enabled) cli_module else null);
+    // Use LLVM for binaries executing okevm on AArch64 with Zig 0.17.1.
+    const engine_llvm: ?bool = if (okevm_enabled and target.result.cpu.arch.isAARCH64()) true else null;
     const cli = b.addExecutable(.{
         .name = "oksolc",
         .root_module = cli_module,
+        .use_llvm = engine_llvm,
     });
     const cli_identity_validation = addCompilerBuildIdentityValidation(
         b,
@@ -352,7 +378,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "yyjson_adapter_c", .module = translated_yyjson_adapter.mod },
         },
     });
-    CompilerNative.link(b, standard_json_fuzz_compiler_module, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{no_native_fuzz_c_coverage});
+    CompilerNative.link(b, &.{standard_json_fuzz_compiler_module}, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{no_native_fuzz_c_coverage});
     const standard_json_fuzz_module = b.createModule(.{
         .root_source_file = b.path("src/fuzz_standard_json.zig"),
         .target = target,
@@ -409,6 +435,32 @@ pub fn build(b: *std.Build) !void {
     dependOnValidation(&cli_version_smoke.step, cli_identity_validation);
     b.step("version-smoke", "Check product and solc-compatible version reporting").dependOn(&cli_version_smoke.step);
     cli_smoke_step.dependOn(&cli_version_smoke.step);
+
+    if (okevm_enabled) {
+        const isolation = b.addRunArtifact(cli);
+        isolation.addArgs(&.{ "test", "--no-cache", "--solc-version", "0.8.36", "--evm-version", "osaka", "--fork", "Osaka" });
+        isolation.addFileArg2(b.path("test/zig/cli/NativeIsolation.t.sol"), .{});
+        const native_test_smoke = b.addSystemCommand(&.{"python3"});
+        native_test_smoke.step.dependOn(&isolation.step);
+        native_test_smoke.addFileArg2(b.path("test/zig/cli/native_test_smoke.py"), .{});
+        native_test_smoke.addArtifactArg2(cli, .{});
+        dependOnValidation(&native_test_smoke.step, cli_identity_validation);
+        const native_smoke = b.step("native-test-smoke", "Compile and run native Solidity fixtures");
+        native_smoke.dependOn(&native_test_smoke.step);
+        const engine = try b.dependencyLazy("okevm", .{ .target = target, .optimize = optimize });
+        const snapshots = b.addTest(.{
+            .name = "native-snapshot-tests",
+            .use_llvm = engine_llvm,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cli/native_test_snapshot.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "okevm", .module = engine.module("evm") }},
+            }),
+        });
+        native_smoke.dependOn(&b.addRunArtifact(snapshots).step);
+        cli_smoke_step.dependOn(&native_test_smoke.step);
+    }
 
     const cli_help_command = b.addRunArtifact(cli);
     isolateCliSmokeEnvironment(b, cli_help_command);

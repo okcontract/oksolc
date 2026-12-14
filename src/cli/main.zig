@@ -10,10 +10,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const clap = @import("clap");
+const terminal = @import("terminal.zig");
 const solidity = @import("solidity");
 const SolcVersion = solidity.SolcVersion;
 const toml = @import("toml");
 const browser_enabled = @import("cli_options").browser_enabled;
+const native_tests_enabled = @import("cli_options").native_tests_enabled;
 const ProjectSources = @import("project_sources.zig");
 const BrowserLive = @import("browser/live.zig").Status;
 
@@ -102,6 +104,62 @@ const standard_json_parsers = .{
     .PATH = clap.parsers.string,
     .INPUT = clap.parsers.string,
     .SIZE = clap.parsers.string,
+};
+
+const test_params = clap.parseParamsComptime(
+    \\-h, --help                      Display help for the test command.
+    \\--base-path <PATH>              Project root (default: detected project root).
+    \\--test-dir <PATH>               Project-relative test directory (default: foundry.toml or test).
+    \\--include-path <PATH>...        Additional source lookup roots.
+    \\--fork <FORK>                   Ethereum runtime rules (default: BPO2).
+    \\--evm-version <EVM>             Code generation target (default: target of --fork).
+    \\--solc-version <SOLC>           Target Solidity 0.8.36 through 0.8.39.
+    \\--optimizer-runs <COUNT>        Optimizer runs (default: 200).
+    \\--bytecode-hash <HASH>           Bytecode metadata hash (ipfs, bzzr1, or none).
+    \\--no-cbor-metadata               Omit the bytecode metadata trailer.
+    \\--gas-limit <GAS>               Gas budget per deployment or call (Foundry default: 1073741824).
+    \\--code-size-limit <COUNT>        Runtime byte limit for test deployments (initcode limit is twice this).
+    \\--fuzz-runs <COUNT>              Accepted trials per parameterized test (default: 256, 0 disables).
+    \\--fuzz-max-rejects <COUNT>       Maximum rejected assumptions per test (default: 4096).
+    \\--fuzz-seed <SEED>               Decimal or hexadecimal 64-bit seed (default: 0).
+    \\--invariant-runs <COUNT>         Independent invariant sequences (default: 256, 0 disables).
+    \\--invariant-depth <COUNT>        Calls per invariant sequence (default: 500).
+    \\--invariant-fail-on-revert       Fail when a handler call reverts.
+    \\--test-jobs <COUNT>              Concurrent test workers (default: project jobs, or 1).
+    \\--rerun <TEXT>                  Run the exact source:contract.signature case in the original project.
+    \\--rerun-failed                  Retry all unsuccessful cases from the last completed test run.
+    \\--overlap                       Start ready test suites while compiling later contracts.
+    \\--allow-internal-expect-revert   Accept a revert at the depth that registered the expectation.
+    \\--isolate                       Run direct test calls and deployments as separate transactions (default).
+    \\--no-isolate                    Share transaction-local state between calls from the test harness.
+    \\--test-env <ASSIGNMENT>...      Explicit NAME=VALUE entries for test environment calls.
+    \\--trust-fork-rpc               Trust historical state from the configured RPC without proofs.
+    \\--show-logs                     Write Solidity console messages to stderr.
+    \\--allow-read <PATH>...         Select readable project paths (default: working directory and descendants).
+    \\--match-contract <TEXT>         Match text in a source:contract name.
+    \\--match-test <TEXT>             Match text in a test signature.
+    \\--json                          Emit per-test results and timings as JSON.
+    \\-v, --verbose                   Show every case and its failure rerun command.
+    \\--no-progress                   Hide live progress and phase announcements.
+    \\--profile-invariants           Include phase timings for each invariant.
+    \\--profile-optimizer <PATH>      Write phase timings and compiler allocation counters as JSON.
+    \\--no-cache                      Do not read or write the persistent compiler cache.
+    \\<SOURCE>...
+    \\
+);
+
+const test_parsers = .{
+    .PATH = clap.parsers.string,
+    .FORK = clap.parsers.string,
+    .EVM = clap.parsers.string,
+    .SOLC = clap.parsers.string,
+    .HASH = clap.parsers.string,
+    .COUNT = clap.parsers.int(u32, 10),
+    .GAS = clap.parsers.int(u64, 10),
+    .SEED = clap.parsers.int(u64, 0),
+    .ASSIGNMENT = clap.parsers.string,
+    .TEXT = clap.parsers.string,
+    .SOURCE = clap.parsers.string,
 };
 
 const browse_params = clap.parseParamsComptime(
@@ -289,6 +347,15 @@ pub fn main(init: std.process.Init) !void {
             result.args.@"no-cache" != 0,
             solc_version,
         );
+    if (native_tests_enabled and std.mem.eql(u8, command, "test")) {
+        try terminal.configure(init);
+        const passed = nativeTestCommand(init, &iterator, result.args.@"no-cache" != 0, if (result.args.@"solc-version" != null) solc_version else null) catch |err| {
+            if (err != error.DiagnosticReported) try reportTestError(init.io, err);
+            std.process.exit(1);
+        };
+        if (!passed) std.process.exit(1);
+        return;
+    }
     if (std.mem.eql(u8, command, "browse"))
         return browseCommand(init, &iterator, result.args.@"no-cache" != 0, solc_version);
     if (std.mem.eql(u8, command, "serve"))
@@ -354,7 +421,7 @@ fn foundryStandardJsonCommand(
     try validateSourcePathArguments(base_path, include_paths);
     var parallel_options = try resolveParallelOptions(
         init,
-        base_path,
+        .{ .base_path = base_path },
         false,
         null,
         no_cache,
@@ -408,7 +475,7 @@ fn compileCommand(
     }
     var parallel_options = try resolveParallelOptions(
         init,
-        null,
+        .{},
         result.args.parallel != 0,
         result.args.jobs,
         global_no_cache or result.args.@"no-cache" != 0,
@@ -464,7 +531,7 @@ fn standardJsonCommand(
     );
     var parallel_options = try resolveParallelOptions(
         init,
-        result.args.@"base-path",
+        .{ .base_path = result.args.@"base-path" },
         result.args.parallel != 0,
         result.args.jobs,
         global_no_cache or result.args.@"no-cache" != 0,
@@ -491,6 +558,437 @@ fn standardJsonCommand(
         },
     );
 }
+
+fn reportTestError(io: std.Io, err: anyerror) !void {
+    const reason: ?[]const u8 = switch (err) {
+        error.InvalidProfilePath => "Give --profile-optimizer a file path to write the report.",
+        error.DuplicateOutputPath => "Choose separate paths for the input, output and optimizer profile.",
+        error.InvalidJobCount, error.InvalidJobs => "The worker count must be at least 1.",
+        error.JobsRequireParallel => "Enable --parallel to set the compiler worker count.",
+        error.NoTestHistory => "Run oksolc test once to record this project's failures.",
+        error.InvalidTestId => "Use --rerun 'path/to/file.sol:Contract.testName()'.",
+        error.CacheDirectoryInsideProject => "Set XDG_CACHE_HOME to a directory outside the project checkout.",
+        error.InvalidProjectConfig => "Check the syntax and option values in oksolc.toml or your user config.toml.",
+        error.InvalidFoundryTestConfig => "Check the syntax and test settings in foundry.toml.",
+        error.FileNotFound => "A required file or directory could not be found.",
+        error.InvalidTestEnvironmentAssignment => "Pass each --test-env assignment as NAME=VALUE.",
+        error.UnknownRuntimeFork => "Choose a supported Ethereum fork with --fork.",
+        error.IncompatibleEvmVersion => "Choose an --evm-version supported by the runtime fork.",
+        error.UnknownEvmVersion => "Choose a supported Solidity --evm-version.",
+        error.InvalidGasLimit => "Choose a --gas-limit between 1 and 9223372036854775807.",
+        else => null,
+    };
+    if (reason) |description| {
+        try terminal.message(io, .red, "Error", "{s} [{s}]", .{ description, @errorName(err) });
+    } else {
+        try terminal.message(io, .red, "Error", "{f} [{s}]", .{ terminal.words(@errorName(err)), @errorName(err) });
+    }
+}
+
+fn argumentError(init: std.process.Init, diagnostic: clap.Diagnostic, err: anyerror) !noreturn {
+    var message: std.Io.Writer.Allocating = .init(init.gpa);
+    defer message.deinit();
+    try diagnostic.report(&message.writer, err);
+    return try terminal.fail(init.io, "{f}", .{terminal.text(std.mem.trimEnd(u8, message.written(), "\n"))});
+}
+
+fn commandHelp(io: std.Io, usage: []const u8, description: []const u8, params: []const clap.Param(clap.Help)) !void {
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &buffer);
+    const term = terminal.stdout(&out.interface);
+    try terminal.styled(term, .bold, "usage: oksolc {s}", .{usage});
+    try term.writer.print("\n{s}\n\n", .{description});
+    try terminal.styled(term, .cyan, "Options\n", .{});
+    try clap.help(term.writer, clap.Help, params, .{
+        .description_on_new_line = false,
+        .description_indent = 2,
+        .indent = 2,
+        .max_width = 80,
+        .spacing_between_parameters = 0,
+    });
+    try term.writer.flush();
+}
+
+fn nativeTestCommand(
+    init: std.process.Init,
+    iterator: *std.process.Args.Iterator,
+    global_no_cache: bool,
+    global_solc_version: ?SolcVersion,
+) !bool {
+    @setEvalBranchQuota(3000);
+    const runner = @import("native_test.zig");
+    const test_config = @import("native_test_config.zig");
+    var diagnostic: clap.Diagnostic = .{};
+    var parsed = clap.parseEx(clap.Help, &test_params, test_parsers, iterator, .{
+        .allocator = init.gpa,
+        .diagnostic = &diagnostic,
+    }) catch |err| {
+        return try argumentError(init, diagnostic, err);
+    };
+    defer parsed.deinit();
+    var effective = parsed;
+    const args = &effective.args;
+    if (args.rerun != null and args.@"rerun-failed" != 0)
+        return try terminal.fail(init.io, "Choose either --rerun ID or --rerun-failed.", .{});
+    if (args.help != 0) {
+        try commandHelp(init.io, "test [OPTIONS] [SOURCE...]", "Compile and run Solidity tests.", &test_params);
+        return true;
+    }
+    const profile_path = args.@"profile-optimizer";
+    try validateProfileOutput(profile_path, null);
+    var project = try resolveParallelOptions(
+        init,
+        .{ .base_path = args.@"base-path", .additional_config = test_config.config_filename },
+        false,
+        null,
+        global_no_cache or args.@"no-cache" != 0,
+    );
+    defer project.deinit();
+    const test_jobs: usize = if (args.@"test-jobs") |count| count else if (project.enabled) project.jobs orelse defaultParallelJobs() else 1;
+    if (test_jobs == 0) return error.InvalidJobCount;
+    const compile_jobs = if (project.enabled) project.jobs orelse defaultParallelJobs() else 1;
+    var discovery = std.heap.ArenaAllocator.init(init.gpa);
+    defer discovery.deinit();
+    const scratch = discovery.allocator();
+    const history_path = testHistoryPath(init, scratch, project) catch |err| unavailable: {
+        if (err == error.OutOfMemory or args.@"rerun-failed" != 0) return err;
+        try terminal.message(init.io, .yellow, "Warning", "Test failure history is unavailable [{s}]", .{@errorName(err)});
+        break :unavailable null;
+    };
+    var record: runner.history.Record = .{};
+    var replay_ids: ?[]const runner.history.CaseId = null;
+    if (args.@"rerun-failed" != 0) {
+        record = try runner.history.Record.load(scratch, init.io, history_path.?);
+        replay_ids = record.cases;
+        inline for (@typeInfo(runner.history.SavedOptions).@"struct".field_names) |name| {
+            const value = &@field(args.*, name);
+            if (value.* == null) value.* = @field(record.options, name);
+        }
+        if (global_solc_version != null) args.@"solc-version" = parsed.args.@"solc-version";
+        if (record.no_cbor) args.@"no-cbor-metadata" = 1;
+        if (record.fail_on_revert) args.@"invariant-fail-on-revert" = 1;
+        if (record.internal_reverts) args.@"allow-internal-expect-revert" = 1;
+        if (effective.positionals[0].len == 0 and parsed.args.@"test-dir" == null)
+            effective.positionals[0] = try replayPaths(init, scratch, record.cwd, record.sources);
+        if (args.@"allow-read".len == 0) args.@"allow-read" = record.read_paths;
+        if (args.@"include-path".len == 0)
+            args.@"include-path" = try replayPaths(init, scratch, record.cwd, record.include_paths);
+    } else if (args.rerun) |value| {
+        replay_ids = try scratch.dupe(runner.history.CaseId, &.{try runner.history.CaseId.parse(value)});
+    }
+    inline for (@typeInfo(runner.history.SavedOptions).@"struct".field_names) |name| {
+        @field(record.options, name) = @field(args.*, name);
+    }
+    if (global_solc_version) |v| record.options.@"solc-version" = args.@"solc-version" orelse v.number();
+    record.no_cbor = args.@"no-cbor-metadata" != 0;
+    record.fail_on_revert = args.@"invariant-fail-on-revert" != 0;
+    record.internal_reverts = args.@"allow-internal-expect-revert" != 0;
+    record.sources = effective.positionals[0];
+    record.include_paths = args.@"include-path";
+    record.read_paths = args.@"allow-read";
+    if (record.sources.len != 0 or record.include_paths.len != 0)
+        record.cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", scratch);
+    const foundry_profile = init.environ_map.get("FOUNDRY_PROFILE") orelse record.profile;
+    record.profile = foundry_profile;
+    const foundry = try test_config.Settings.load(scratch, init.io, project.project_root, foundry_profile);
+    const isolate = try test_config.isolationMode(
+        args.isolate != 0,
+        args.@"no-isolate" != 0,
+        init.environ_map.get("FOUNDRY_ISOLATE"),
+        record.isolate orelse foundry.isolate,
+    );
+    record.isolate = isolate;
+    const runtime = try runner.Runtime.parse(args.fork orelse "BPO2", args.@"evm-version" orelse foundry.evm_version, args.@"gas-limit");
+    const solc_version = try selectSolcVersion(init.io, args.@"solc-version", global_solc_version orelse foundry.solc_version orelse SolcVersion.default);
+    for (args.@"test-env") |assignment| {
+        const separator = std.mem.findScalar(u8, assignment, '=') orelse return error.InvalidTestEnvironmentAssignment;
+        if (separator == 0) return error.InvalidTestEnvironmentAssignment;
+    }
+    const public_rpc = @import("native_test_public_rpc.zig");
+    const fork_env = try public_rpc.environment(scratch, args.@"test-env", init.environ_map);
+    var rpc_directory = public_rpc.Directory.init(init.gpa);
+    defer rpc_directory.deinit();
+    const invariant_defaults: @import("native_test_invariant.zig").Options = .{};
+    var run_options: runner.Options = .{
+        .rpc_endpoints = foundry.rpc_endpoints,
+        .fork_state_access = if (args.@"trust-fork-rpc" != 0) .trusted_rpc else .proofs,
+        .runtime = runtime,
+        .code_size_limit = if (args.@"code-size-limit") |limit| @as(usize, limit) else foundry.code_size_limit,
+        .foundry_profile = foundry_profile,
+        .isolate = isolate,
+        .allow_internal_expect_revert = args.@"allow-internal-expect-revert" != 0 or (foundry.allow_internal_expect_revert orelse false),
+        .variables = fork_env.entries,
+        .public_rpcs = if (fork_env.enabled) &rpc_directory else null,
+        .show_logs = args.@"show-logs" != 0,
+        .profile_invariants = args.@"profile-invariants" != 0,
+        .test_jobs = test_jobs,
+        .fuzz = .{
+            .runs = args.@"fuzz-runs" orelse foundry.fuzz_runs orelse 256,
+            .max_rejects = args.@"fuzz-max-rejects" orelse 4096,
+            .seed = args.@"fuzz-seed" orelse 0,
+        },
+        .invariant = .{
+            .runs = args.@"invariant-runs" orelse foundry.invariant_runs orelse invariant_defaults.runs,
+            .depth = args.@"invariant-depth" orelse foundry.invariant_depth orelse invariant_defaults.depth,
+            .fail_on_revert = args.@"invariant-fail-on-revert" != 0 or (foundry.invariant_fail_on_revert orelse false),
+        },
+        .match_contract = args.@"match-contract",
+        .match_test = args.@"match-test",
+        .json = args.json != 0,
+        .verbose = args.verbose != 0,
+        .rerun = replay_ids,
+        .history_path = history_path,
+        .history_record = record,
+        .rerun_args = if (args.json == 0) try testRerunArgs(scratch, effective, global_no_cache, global_solc_version) else &.{},
+    };
+    if (replay_ids) |ids| if (ids.len == 0) return runner.run(init, &.{}, run_options);
+    var loader = try FileSourceLoader.init(init.gpa, init.io, .{
+        .base_path = project.project_root,
+        .include_paths = args.@"include-path",
+    });
+    defer loader.deinit();
+    const read_paths = try testReadPaths(scratch, init.io, project.project_root, args.@"allow-read");
+    const paths = if (effective.positionals[0].len != 0) effective.positionals[0] else paths: {
+        const test_dir = args.@"test-dir" orelse foundry.test_dir orelse "test";
+        try ProjectSources.validatePath(test_dir);
+        const root = try std.Io.Dir.path.resolveAlloc(scratch, &.{ project.project_root, test_dir });
+        var directory = loader.openCanonicalDirectory(root, true) catch |err| {
+            return try terminal.fail(init.io, "Cannot open test directory {f} [{s}]", .{ terminal.text(root), @errorName(err) });
+        };
+        defer directory.close(init.io);
+        const names = try ProjectSources.collectAlloc(scratch, init.io, directory, root);
+        break :paths names.items.items;
+    };
+    if (paths.len == 0) {
+        return try terminal.fail(init.io, "No Solidity test sources found", .{});
+    }
+    var sources = try CompileInput.loadSourcesAt(init.gpa, init.io, paths, project.project_root);
+    defer sources.deinit();
+    var filtered_sources: std.array_hash_map.String(void) = .empty;
+    defer filtered_sources.deinit(scratch);
+    const test_sources = if (run_options.match_contract) |filter| selected: {
+        var selected: std.ArrayList(CompileInput.Source) = .empty;
+        for (sources.sources) |source| {
+            if (try runner.sourceMatches(init.gpa, source.name, source.content, filter)) {
+                try selected.append(scratch, source);
+            } else try filtered_sources.put(scratch, source.name, {});
+        }
+        break :selected selected.items;
+    } else sources.sources;
+    if (test_sources.len == 0) return runner.run(init, &.{}, run_options);
+    const remappings = try CompileInput.readRemappingsAlloc(init.gpa, init.io, project.project_root);
+    defer if (remappings) |contents| init.gpa.free(contents);
+    const metadata_hash = if (args.@"bytecode-hash") |hash| try test_config.parseMetadataHash(hash) else foundry.metadata_hash;
+    const cbor_metadata = if (args.@"no-cbor-metadata" != 0) false else foundry.cbor_metadata;
+    const input_settings: CompileInput.Options = .{
+        .remappings = remappings,
+        .native_tests = true,
+        .evm_version = runtime.codegen.name(),
+        .optimizer_runs = args.@"optimizer-runs" orelse foundry.optimizer_runs orelse 200,
+        .metadata_hash = metadata_hash,
+        .cbor_metadata = cbor_metadata,
+    };
+    const input = try CompileInput.buildAlloc(init.gpa, test_sources, input_settings);
+    defer init.gpa.free(input);
+    const started = std.Io.Clock.awake.now(init.io);
+    var progress: runner.Progress = .{
+        .io = init.io,
+        .human = !run_options.json,
+        .live = args.@"no-progress" == 0,
+        .started = started,
+        .compile_limit = compile_jobs,
+    };
+    defer progress.finish();
+    run_options.progress = if (progress.human) &progress else null;
+    var compile_options: CompileOptions = .{
+        .parallel = project.enabled,
+        .jobs = project.jobs,
+        .project_root = project.project_root,
+        .security_root = project.security_root,
+        .cache = project.cache,
+        .test_response_cache = true,
+        .test_progress = run_options.progress,
+    };
+    var resources: NativeTestResources = .{
+        .init = init,
+        .sources = test_sources,
+        .settings = input_settings,
+        .solc_version = solc_version,
+        .options = compile_options,
+        .loader = &loader,
+        .read_paths = read_paths,
+    };
+    resources.options.test_progress = null;
+    var services: TestServices.Services = .{
+        .arena = .init(init.gpa),
+        .io = init.io,
+        .project_root = project.project_root,
+        .context = &resources,
+        .compile = NativeTestResources.compile,
+        .read = NativeTestResources.read,
+    };
+    defer services.deinit();
+    run_options.services = &services;
+    var overlap: runner.Overlap = .{ .init = init, .options = run_options, .arena = .init(init.gpa) };
+    defer overlap.deinit();
+    const budget = @max(compile_jobs, test_jobs);
+    const artifact_sink = if (args.overlap != 0 and !run_options.show_logs and budget > 1) overlap.start() else null;
+    if (artifact_sink != null) {
+        run_options.overlap = &overlap;
+        progress.compile_limit = @min(compile_jobs, budget - 1);
+        if (compile_options.parallel) compile_options.jobs = progress.compile_limit;
+        // On-demand artifact compilation runs in the requesting test's slot.
+        resources.options.parallel = false;
+        resources.options.jobs = null;
+    }
+    try progress.begin(progress.human and progress.live and
+        !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb") and
+        try std.Io.File.stderr().isTty(init.io));
+    var compiler_profiler = if (profile_path != null) Profiler.init(init.gpa, init.io) else undefined;
+    const profiler = if (profile_path != null) &compiler_profiler else null;
+    defer if (profiler) |value| value.deinit();
+    var output = try compileOnce(init, .{
+        .input = input,
+        .solc_version = solc_version,
+        .progress = progress.reporter(),
+        .native_test_selection = .{
+            .match_contract = run_options.match_contract,
+            .match_test = run_options.match_test,
+            .invariants_enabled = run_options.invariant.runs != 0 and run_options.invariant.depth != 0,
+            .artifact_sink = artifact_sink,
+            .filtered_sources = filtered_sources,
+            .warning_paths = .{ .project_root = project.project_root, .ignored = foundry.ignored_warnings_from },
+        },
+    }, compile_options, &loader, profiler);
+    defer output.deinit();
+    const compilation = try std.json.parseFromSliceLeaky(runner.Compilation, scratch, output.bytes, .{ .ignore_unknown_fields = true });
+    // Replay retains the artifact catalog available in the original run.
+    var catalog_options = run_options;
+    catalog_options.rerun = null;
+    const catalog = if (try runner.needsInvariantCatalog(scratch, &compilation, catalog_options))
+        try runner.Catalog.init(scratch, &compilation)
+    else
+        null;
+    run_options.catalog = catalog orelse .{};
+    services.catalog = catalog;
+    run_options.compile_ns = runner.elapsed(init.io, started);
+    if (profile_path) |path| {
+        const report = try compiler_profiler.reportJsonAlloc(init.gpa);
+        defer init.gpa.free(report);
+        try writeOutput(init.io, path, report);
+    }
+    return runner.run(init, &compilation, run_options);
+}
+
+fn testHistoryPath(init: std.process.Init, arena: std.mem.Allocator, project: ParallelOptions) ![]const u8 {
+    const directory = try artifactCacheDirectoryPathAlloc(init, project.project_root);
+    defer init.gpa.free(directory);
+    const path = try std.Io.Dir.path.join(arena, &.{ directory, "last-test-failures-v1.json" });
+    if (pathContainedBy(project.security_root, path)) return error.CacheDirectoryInsideProject;
+    if (!try prepareTrustedArtifactCacheDirectory(arena, init.io, path, project.security_root))
+        return error.TestHistoryUnavailable;
+    return path;
+}
+
+fn replayPaths(init: std.process.Init, arena: std.mem.Allocator, cwd: []const u8, paths: []const []const u8) ![]const []const u8 {
+    if (paths.len == 0) return paths;
+    const current = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+    if (std.mem.eql(u8, cwd, current)) return paths;
+    const resolved = try arena.alloc([]const u8, paths.len);
+    for (paths, resolved) |path, *target| target.* = try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
+    return resolved;
+}
+
+// Rebuild replay arguments from parsed values so option-like paths and private
+// test environment assignments retain their argument boundaries.
+fn testRerunArgs(arena: std.mem.Allocator, parsed: anytype, global_no_cache: bool, global_version: ?SolcVersion) ![]const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    errdefer args.deinit(arena);
+    if (global_no_cache and parsed.args.@"no-cache" == 0) try args.append(arena, "--no-cache");
+    if (global_version) |version| if (parsed.args.@"solc-version" == null)
+        try args.appendSlice(arena, &.{ "--solc-version", version.number() });
+    inline for (test_params) |param| {
+        const name = comptime param.names.long orelse continue;
+        if (comptime std.mem.eql(u8, name, "rerun") or std.mem.eql(u8, name, "rerun-failed") or std.mem.eql(u8, name, "fuzz-seed") or
+            std.mem.eql(u8, name, "profile-optimizer") or std.mem.eql(u8, name, "test-env")) continue;
+        const flag = "--" ++ name;
+        const value = @field(parsed.args, name);
+        switch (param.takes_value) {
+            .none => if (value != 0) try args.append(arena, flag),
+            .one => if (value) |v| {
+                const text = if (@typeInfo(@TypeOf(v)) == .int) try arena.print("{d}", .{v}) else v;
+                try args.appendSlice(arena, &.{ flag, text });
+            },
+            .many => for (value) |v| try args.appendSlice(arena, &.{ flag, v }),
+        }
+    }
+    if (parsed.positionals[0].len != 0) {
+        try args.append(arena, "--");
+        try args.appendSlice(arena, parsed.positionals[0]);
+    }
+    return args.items;
+}
+
+const TestServices = @import("native_test_services.zig");
+
+fn testReadPaths(arena: std.mem.Allocator, io: std.Io, project_root: []const u8, requested: []const []const u8) ![]const []const u8 {
+    if (requested.len == 0) {
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+        // Only the intersection of the project and the invocation directory is readable.
+        if (pathContainedBy(cwd, project_root)) return arena.dupe([]const u8, &.{project_root});
+        if (pathContainedBy(project_root, cwd)) return arena.dupe([]const u8, &.{cwd});
+        return &.{};
+    }
+    const paths = try arena.alloc([]const u8, requested.len);
+    for (requested, paths) |path, *resolved| {
+        resolved.* = try std.Io.Dir.path.resolveAlloc(arena, &.{ project_root, path });
+        if (!pathContainedBy(project_root, resolved.*)) return error.TestReadOutsideProject;
+    }
+    return paths;
+}
+
+const NativeTestResources = struct {
+    init: std.process.Init,
+    sources: []const CompileInput.Source,
+    settings: CompileInput.Options,
+    solc_version: SolcVersion,
+    options: CompileOptions,
+    loader: *FileSourceLoader,
+    read_paths: []const []const u8,
+
+    fn compile(context: *anyopaque, allocator: std.mem.Allocator, query: TestServices.Query) ![]u8 {
+        const self: *NativeTestResources = @ptrCast(@alignCast(context));
+        var options = self.settings;
+        options.native_tests = false;
+        options.native_test_catalog = query == .catalog;
+        if (query == .artifact) options.test_artifact = .{ .source = query.artifact.source, .name = query.artifact.name };
+        const input = try CompileInput.buildAlloc(self.init.gpa, self.sources, options);
+        defer self.init.gpa.free(input);
+        self.loader.reset();
+        var output = try compileOnce(self.init, .{ .input = input, .solc_version = self.solc_version }, self.options, self.loader, null);
+        defer output.deinit();
+        return allocator.dupe(u8, output.bytes);
+    }
+
+    fn read(context: *anyopaque, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+        const self: *NativeTestResources = @ptrCast(@alignCast(context));
+        if (path.len == 0 or path.len > max_source_path_bytes or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidTestFilePath;
+        const absolute = try std.Io.Dir.path.resolveAlloc(self.init.gpa, &.{ self.options.project_root, path });
+        defer self.init.gpa.free(absolute);
+        for (self.read_paths) |allowed| {
+            if (!pathContainedBy(allowed, absolute)) continue;
+            self.loader.reset();
+            return switch (try self.loader.readAuthorizedCandidateAlloc(allocator, absolute)) {
+                .contents => |data| data,
+                .not_found => error.TestFileNotFound,
+                .denied => error.TestFileReadDenied,
+                .too_large => error.TestFileTooLarge,
+            };
+        }
+        return error.TestFileReadDenied;
+    }
+};
 
 const browser_disabled_message = "The web browser is disabled in this build. Rebuild with zig build -Dbrowser=true.\n";
 
@@ -529,7 +1027,13 @@ fn browseCommand(init: std.process.Init, iterator: *std.process.Args.Iterator, g
     var store = try BrowserStore.open(init.gpa, init.io, database_path);
     defer store.deinit();
     if (has_input) {
-        var resolved: ?ParallelOptions = if (compiling) try resolveParallelOptions(init, result.args.@"base-path", result.args.parallel != 0, result.args.jobs, global_no_cache or result.args.@"no-cache" != 0) else null;
+        var resolved: ?ParallelOptions = if (compiling) try resolveParallelOptions(
+            init,
+            .{ .base_path = result.args.@"base-path" },
+            result.args.parallel != 0,
+            result.args.jobs,
+            global_no_cache or result.args.@"no-cache" != 0,
+        ) else null;
         defer if (resolved) |*options| options.deinit();
         const request = if (result.args.request) |path| read: {
             const original = try readInputAlloc(init, path);
@@ -592,7 +1096,7 @@ fn browseCommand(init: std.process.Init, iterator: *std.process.Args.Iterator, g
 
 fn browserDatabasePathAlloc(init: std.process.Init, explicit: ?[]const u8, base_path: ?[]const u8) ![]u8 {
     if (explicit) |path| return init.gpa.dupe(u8, path);
-    const project_root = try projectRootAlloc(init, base_path);
+    const project_root = try projectRootAlloc(init, .{ .base_path = base_path });
     defer init.gpa.free(project_root);
     const directory_path = try std.Io.Dir.path.join(init.gpa, &.{ project_root, ".oksolc" });
     defer init.gpa.free(directory_path);
@@ -638,7 +1142,7 @@ fn serveCommand(
     );
     var options = try resolveParallelOptions(
         init,
-        result.args.@"base-path",
+        .{ .base_path = result.args.@"base-path" },
         result.args.parallel != 0,
         result.args.jobs,
         global_no_cache or result.args.@"no-cache" != 0,
@@ -1141,7 +1645,7 @@ fn watchCommand(
 
     var options = try resolveParallelOptions(
         init,
-        result.args.@"base-path",
+        .{ .base_path = result.args.@"base-path" },
         result.args.parallel != 0,
         result.args.jobs,
         global_no_cache or result.args.@"no-cache" != 0,
@@ -1246,7 +1750,7 @@ fn cacheCommand(
     if (result.args.help != 0) return writeCacheHelp(init.io);
 
     const operation = result.positionals[0] orelse return writeCacheHelp(init.io);
-    const project_root = try projectRootAlloc(init, null);
+    const project_root = try projectRootAlloc(init, .{});
     defer init.gpa.free(project_root);
     const security_root = try securityRootAlloc(init.gpa, init.io, project_root);
     defer init.gpa.free(security_root);
@@ -1370,7 +1874,7 @@ fn cleanCommand(
     defer result.deinit();
     if (result.args.help != 0) return writeCleanHelp(init.io);
 
-    const project_root = try projectRootAlloc(init, null);
+    const project_root = try projectRootAlloc(init, .{});
     defer init.gpa.free(project_root);
     const security_root = try securityRootAlloc(init.gpa, init.io, project_root);
     defer init.gpa.free(security_root);
@@ -1463,7 +1967,7 @@ fn installCommand(init: std.process.Init, iterator: *std.process.Args.Iterator) 
     const jobs = result.args.jobs orelse 4;
     if (jobs == 0) return error.InvalidJobs;
     if (result.args.@"base-path") |path| if (path.len == 0) return error.InvalidBasePath;
-    const project_root = try projectRootAlloc(init, result.args.@"base-path");
+    const project_root = try projectRootAlloc(init, .{ .base_path = result.args.@"base-path" });
     defer init.gpa.free(project_root);
     return @import("install.zig").run(init.gpa, init.io, project_root, jobs);
 }
@@ -1574,12 +2078,12 @@ const ParallelOptions = struct {
 
 fn resolveParallelOptions(
     init: std.process.Init,
-    base_path: ?[]const u8,
+    project: ProjectRootOptions,
     cli_parallel: bool,
     cli_jobs: ?usize,
     cli_no_cache: bool,
 ) !ParallelOptions {
-    const project_root = try projectRootAlloc(init, base_path);
+    const project_root = try projectRootAlloc(init, project);
     errdefer init.gpa.free(project_root);
     const security_root = try securityRootAlloc(init.gpa, init.io, project_root);
     errdefer init.gpa.free(security_root);
@@ -1967,6 +2471,14 @@ fn writeServeFrame(writer: *std.Io.Writer, bytes: []const u8) !void {
     try writer.writeAll(bytes);
 }
 
+fn validateProfileOutput(profile_path: ?[]const u8, output_path: ?[]const u8) !void {
+    if (profile_path) |path| {
+        if (std.mem.eql(u8, path, "-")) return error.InvalidProfilePath;
+        if (output_path) |output|
+            if (std.mem.eql(u8, path, output)) return error.DuplicateOutputPath;
+    }
+}
+
 fn compileAndWrite(
     init: std.process.Init,
     input: []const u8,
@@ -1981,53 +2493,24 @@ fn compileAndWrite(
     cache_policy: CachePolicy,
     source_paths: SourcePathConfiguration,
 ) !void {
-    if (profile_path) |path| {
-        if (std.mem.eql(u8, path, "-")) return error.InvalidProfilePath;
-        if (output_path) |output|
-            if (std.mem.eql(u8, path, output)) return error.DuplicateOutputPath;
-    }
-    if (!parallel and requested_jobs != null) return error.JobsRequireParallel;
-    const parallel_jobs = if (parallel)
-        requested_jobs orelse defaultParallelJobs()
-    else
-        1;
-    if (parallel_jobs == 0) return error.InvalidJobCount;
-
-    var parallel_backend: std.Io.Threaded = undefined;
-    const compiler_io: ?std.Io = if (parallel) io: {
-        parallel_backend = .init(std.heap.smp_allocator, .{
-            .async_limit = .limited(parallel_jobs - 1),
-        });
-        break :io parallel_backend.io();
-    } else null;
-    defer if (parallel) parallel_backend.deinit();
-
+    try validateProfileOutput(profile_path, output_path);
     var progress = CliProgress.init(init.io, show_progress);
     defer progress.deinit();
     var loader_state = try FileSourceLoader.init(init.gpa, init.io, source_paths);
     defer loader_state.deinit();
     var profiler = Profiler.init(init.gpa, init.io);
     defer profiler.deinit();
-    var session = try WorkflowSession.init(
-        init,
-        project_root,
-        security_root,
-        cache_policy,
-    );
-    defer session.deinit();
-    // This entry point performs one compilation. Reclaim temporary cache
-    // payloads early when no persistent cache can serve incremental hits.
-    // Serve/watch and SQLite sessions retain their usual allocation policy.
-    if (session == .memory)
-        session.memory.backend_cache.release_temporary_payloads = true;
-    session.setOptimizerProfiler(if (profile_path != null) &profiler else null);
-    var output = try session.compiler().compile(init.gpa, .{
+    var output = try compileOnce(init, .{
         .input = input,
         .solc_version = solc_version,
-        .io = compiler_io,
-        .source_loader = loader_state.interface(),
         .progress = progress.reporter(),
-    });
+    }, .{
+        .parallel = parallel,
+        .jobs = requested_jobs,
+        .project_root = project_root,
+        .security_root = security_root,
+        .cache = cache_policy,
+    }, &loader_state, if (profile_path != null) &profiler else null);
     defer output.deinit();
     if (output_path == null or std.mem.eql(u8, output_path.?, "-"))
         progress.finish()
@@ -2042,6 +2525,67 @@ fn compileAndWrite(
         defer init.gpa.free(report);
         try writeOutput(init.io, path, report);
     }
+}
+
+const CompileOptions = struct {
+    parallel: bool,
+    jobs: ?usize,
+    project_root: []const u8,
+    security_root: []const u8,
+    cache: CachePolicy,
+    test_response_cache: bool = false,
+    test_progress: ?*@import("native_test_progress.zig").Progress = null,
+};
+
+fn compileOnce(
+    init: std.process.Init,
+    input: solidity.standard_json.Request,
+    options: CompileOptions,
+    loader: *FileSourceLoader,
+    profiler: ?*Profiler,
+) !solidity.standard_json.Output {
+    if (!options.parallel and options.jobs != null) return error.JobsRequireParallel;
+    const jobs = if (options.parallel) options.jobs orelse defaultParallelJobs() else 1;
+    if (jobs == 0) return error.InvalidJobCount;
+
+    var parallel_backend: std.Io.Threaded = undefined;
+    var request = input;
+    if (options.parallel) {
+        parallel_backend = .init(std.heap.smp_allocator, .{ .async_limit = .limited(jobs - 1) });
+        request.io = parallel_backend.io();
+    }
+    defer if (options.parallel) parallel_backend.deinit();
+    request.source_loader = loader.interface();
+    var session = try WorkflowSession.init(init, options.project_root, options.security_root, options.cache);
+    defer session.deinit();
+    if (session == .memory) session.memory.backend_cache.release_temporary_payloads = true;
+    session.setOptimizerProfiler(profiler);
+    // Source callbacks finish during the serial frontend, before worker codegen.
+    if (options.test_response_cache and profiler == null and session == .sqlite) {
+        if (session.sqlite.store) |database| {
+            const cache = @import("native_test_cache.zig");
+            const provider = request.source_loader.?;
+            const backend = database.artifactStore();
+            const key = cache.reference(request);
+            if (options.test_progress) |progress| progress.checkingCache();
+            loader.reset();
+            const cached = cache.load(init.gpa, backend, key, provider) catch null;
+            if (cached) |output| {
+                if (options.test_progress) |progress| progress.cacheHit();
+                return output;
+            }
+            // Validation uses the same loader and byte budget as compilation.
+            // Restore its accounting before making a fresh request.
+            loader.reset();
+            var observed: cache.Recorder = .{ .allocator = init.gpa, .loader = provider };
+            defer observed.deinit();
+            request.source_loader = observed.interface();
+            const output = try session.compiler().compile(init.gpa, request);
+            observed.save(backend, key, output.bytes) catch return output;
+            return output;
+        }
+    }
+    return session.compiler().compile(init.gpa, request);
 }
 
 fn userConfigPathAlloc(init: std.process.Init) !?[]u8 {
@@ -2156,27 +2700,34 @@ fn parseCacheAuthenticationKey(
 
 const pathContainedBy = ProjectSources.pathContainedBy;
 
+const ProjectRootOptions = struct {
+    base_path: ?[]const u8 = null,
+    additional_config: ?[]const u8 = null,
+};
+
 fn projectRootAlloc(
     init: std.process.Init,
-    explicit_base_path: ?[]const u8,
+    options: ProjectRootOptions,
 ) ![]u8 {
-    if (explicit_base_path) |path| {
+    if (options.base_path) |path| {
         if (path.len != 0) return canonicalDirectoryAlloc(init, path);
     }
 
     const current = try canonicalDirectoryAlloc(init, ".");
     defer init.gpa.free(current);
-    return findProjectRootAlloc(init.gpa, init.io, current);
+    return findProjectRootAlloc(init.gpa, init.io, current, options.additional_config);
 }
 
 fn findProjectRootAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
     start: []const u8,
+    additional_config: ?[]const u8,
 ) ![]u8 {
     var candidate: []const u8 = start;
     while (true) {
         if (try childPathExists(allocator, io, candidate, project_config_filename) or
+            (if (additional_config) |name| try childPathExists(allocator, io, candidate, name) else false) or
             try childPathExists(allocator, io, candidate, repository_marker))
         {
             return allocator.dupe(u8, candidate);
@@ -2547,7 +3098,7 @@ const FileSourceLoader = struct {
     }
 
     fn interface(self: *FileSourceLoader) solidity.standard_json.SourceLoader {
-        return .{ .context = self, .read_fn = read };
+        return .{ .context = self, .read_fn = read, .read_with_root_fn = readWithRoot };
     }
 
     fn addRoot(self: *FileSourceLoader, path: []const u8, lookup: bool) !void {
@@ -2590,10 +3141,21 @@ const FileSourceLoader = struct {
         kind: []const u8,
         path: []const u8,
     ) solidity.standard_json.SourceReadError!solidity.standard_json.SourceReadResult {
+        var root: ?[]const u8 = null;
+        return readWithRoot(opaque_context, allocator, kind, path, &root);
+    }
+
+    fn readWithRoot(
+        opaque_context: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        kind: []const u8,
+        path: []const u8,
+        lookup_root: *?[]const u8,
+    ) solidity.standard_json.SourceReadError!solidity.standard_json.SourceReadResult {
         const self: *FileSourceLoader = @ptrCast(@alignCast(opaque_context orelse
             return error.InternalFailure));
         if (!std.mem.eql(u8, kind, "source")) return .unsupported;
-        return switch (try self.readPathAlloc(allocator, path)) {
+        return switch (try self.readPathWithRootAlloc(allocator, path, lookup_root)) {
             .contents => |contents| .{ .contents = contents },
             .not_found => .{ .failure = try allocator.dupe(
                 u8,
@@ -2615,6 +3177,16 @@ const FileSourceLoader = struct {
         allocator: std.mem.Allocator,
         raw_path: []const u8,
     ) error{OutOfMemory}!ReadAttempt {
+        var root: ?[]const u8 = null;
+        return self.readPathWithRootAlloc(allocator, raw_path, &root);
+    }
+
+    fn readPathWithRootAlloc(
+        self: *FileSourceLoader,
+        allocator: std.mem.Allocator,
+        raw_path: []const u8,
+        selected_root: *?[]const u8,
+    ) error{OutOfMemory}!ReadAttempt {
         const path = if (std.mem.startsWith(u8, raw_path, "file://"))
             raw_path["file://".len..]
         else
@@ -2622,6 +3194,7 @@ const FileSourceLoader = struct {
         if (path.len == 0 or path.len > max_source_path_bytes) return .denied;
 
         if (std.Io.Dir.path.isAbsolute(path)) {
+            selected_root.* = "";
             const candidate = try std.Io.Dir.path.resolveAlloc(allocator, &.{path});
             defer allocator.free(candidate);
             return self.readAuthorizedCandidateAlloc(allocator, candidate);
@@ -2636,7 +3209,10 @@ const FileSourceLoader = struct {
             defer allocator.free(candidate);
             switch (try self.readAuthorizedCandidateAlloc(allocator, candidate)) {
                 .not_found => continue,
-                else => |attempt| return attempt,
+                else => |attempt| {
+                    selected_root.* = lookup_root.canonical_path;
+                    return attempt;
+                },
             }
         }
         return .not_found;
@@ -2844,6 +3420,7 @@ fn writeMainHelp(io: std.Io) !void {
         \\  oksolc browse [--request FILE | SOURCE...] [--import-output FILE] [--database FILE] [--port 8080]
         \\  oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
         \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
+    ++ (if (native_tests_enabled) "\n  oksolc test [OPTIONS] [SOURCE...]" else "") ++ "\n" ++
         \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]
         \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
         \\  oksolc cache stats
@@ -3490,6 +4067,7 @@ test "project discovery prefers the nearest config and stops at a repository" {
     defer temporary.cleanup();
     try temporary.dir.createDirPath(std.testing.io, "repo/.git");
     try temporary.dir.createDirPath(std.testing.io, "repo/contracts/nested");
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "repo/contracts/foundry.toml", .data = "" });
 
     const repository_path = try std.testing.allocator.print(
         ".zig-cache/tmp/{s}/repo",
@@ -3512,9 +4090,27 @@ test "project discovery prefers the nearest config and stops at a repository" {
         std.testing.allocator,
         std.testing.io,
         nested_path,
+        null,
     );
     defer std.testing.allocator.free(outer);
     try std.testing.expectEqualStrings(repository, outer);
+
+    const expected_nested = try std.Io.Dir.path.join(
+        std.testing.allocator,
+        &.{ repository, "contracts" },
+    );
+    defer std.testing.allocator.free(expected_nested);
+    const foundry_project = try findProjectRootAlloc(
+        std.testing.allocator,
+        std.testing.io,
+        nested_path,
+        @import("native_test_config.zig").config_filename,
+    );
+    defer std.testing.allocator.free(foundry_project);
+    try std.testing.expectEqualStrings(expected_nested, foundry_project);
+    const boundary = try securityRootAlloc(std.testing.allocator, std.testing.io, foundry_project);
+    defer std.testing.allocator.free(boundary);
+    try std.testing.expectEqualStrings(repository, boundary);
 
     try temporary.dir.writeFile(std.testing.io, .{
         .sub_path = "repo/contracts/oksolc.toml",
@@ -3524,13 +4120,9 @@ test "project discovery prefers the nearest config and stops at a repository" {
         std.testing.allocator,
         std.testing.io,
         nested_path,
+        null,
     );
     defer std.testing.allocator.free(nested_project);
-    const expected_nested = try std.Io.Dir.path.join(
-        std.testing.allocator,
-        &.{ repository, "contracts" },
-    );
-    defer std.testing.allocator.free(expected_nested);
     try std.testing.expectEqualStrings(expected_nested, nested_project);
 }
 
@@ -3920,6 +4512,10 @@ test "live publication retries retain output and invalidate changed request or i
 test {
     _ = CompileInput;
     _ = @import("install.zig");
+    _ = @import("native_test_cache.zig");
+    _ = @import("native_test_config.zig");
+    _ = @import("native_test_json.zig");
+    if (native_tests_enabled) _ = @import("native_test.zig");
     _ = ProjectSources;
     _ = @import("browser/capture.zig");
     if (browser_enabled) _ = @import("browser/server.zig");

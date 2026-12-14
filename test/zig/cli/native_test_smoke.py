@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0
+# Copyright (C) 2026 OKcontract Pte. Ltd.
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+
+EVENTS = '''
+interface Vm {
+    function expectEmit() external;
+    function expectEmit(address emitter) external;
+    function expectEmit(bool, bool, bool, bool, address emitter) external;
+}
+
+contract Emitter {
+    event Value(uint256 indexed value);
+    uint256 count;
+    function touch() external { count++; }
+    function emitValue(uint256 value) external { emit Value(value); }
+    function emitValues(uint256 times) external {
+        for (uint256 i; i < times; ++i) emit Value(1);
+    }
+    function emitPair(uint256 first) external { emit Value(first); emit Value(3 - first); }
+}
+
+contract Relay is Emitter {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+
+    function forward(Emitter target, bool emitActual) public {
+        if (emitActual) emit Value(1);
+        expectFromTarget(target, 1);
+    }
+
+    function expectFromTarget(Emitter target, uint256 times) public {
+        vm.expectEmit(address(target)); emit Value(1);
+        target.emitValues(times);
+    }
+
+    function expectPair(Emitter target, uint256 first, bool anyValue) external {
+        if (anyValue) vm.expectEmit(false, false, false, false, address(target));
+        else vm.expectEmit(address(target));
+        emit Value(2);
+        target.emitPair(first);
+    }
+
+    function registerOnly(Emitter target, bool callBeforeReturn) external {
+        vm.expectEmit(address(target)); emit Value(2);
+        if (callBeforeReturn) target.touch();
+    }
+    function emitLater(Emitter target, bool callBeforeReturn) external {
+        this.registerOnly(target, callBeforeReturn);
+        target.emitPair(1);
+    }
+
+    function forwardAndRevert() external { forward(this, false); revert(); }
+    function retry(bool reuseMatchedIndex) external {
+        try this.forwardAndRevert() {} catch {}
+        if (reuseMatchedIndex) emit Value(0);
+        emit Value(1);
+    }
+}
+
+contract EventTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    event Value(uint256 indexed value);
+    Emitter target;
+    Relay relay;
+
+    constructor() { vm.expectEmit(); emit Value(0); emit Value(0); }
+    function setUp() external { target = new Emitter(); relay = new Relay(); }
+
+    function testDirect() external { vm.expectEmit(); emit Value(1); emit Value(1); }
+
+    function testBeforeChild() external {
+        vm.expectEmit(); emit Value(1); emit Value(1); target.touch();
+    }
+
+    function testSameFrameAndChild() external {
+        vm.expectEmit(); emit Value(1);
+        vm.expectEmit(address(target)); emit Value(2);
+        emit Value(1); target.emitValue(2);
+    }
+
+    function emitInsideChild() external { vm.expectEmit(); emit Value(1); emit Value(1); }
+    function testNested() external { this.emitInsideChild(); }
+
+    function testNestedTemplateHasWrongEmitter() external {
+        vm.expectEmit(address(relay)); emit Value(1);
+        relay.forward(target, false);
+    }
+
+    function testNestedActualHasRightEmitter() external {
+        vm.expectEmit(address(relay)); emit Value(1);
+        relay.forward(target, true);
+    }
+
+    function testRevertedTemplateIndexIsReusable() external {
+        vm.expectEmit(address(relay)); emit Value(1);
+        relay.retry(false);
+    }
+
+    function testRevertedMatchIndexIsReusable() external {
+        vm.expectEmit(address(relay)); emit Value(1);
+        relay.retry(true);
+    }
+
+    function testNestedOneActualLog() external {
+        vm.expectEmit(address(target)); emit Value(1);
+        relay.expectFromTarget(target, 1);
+    }
+
+    function testNestedTwoActualLogs() external {
+        vm.expectEmit(address(target)); emit Value(1);
+        relay.expectFromTarget(target, 2);
+    }
+
+    function checkPair(uint256 first, bool anyValue) internal {
+        vm.expectEmit(address(target)); emit Value(1);
+        relay.expectPair(target, first, anyValue);
+    }
+    function testNestedForwardBroad() external { checkPair(1, true); }
+    function testNestedReverseBroad() external { checkPair(2, true); }
+    function testNestedForwardExact() external { checkPair(1, false); }
+    function testNestedReverseExact() external { checkPair(2, false); }
+
+    function testNestedLaterLogs() external {
+        vm.expectEmit(address(target)); emit Value(1);
+        relay.emitLater(target, false);
+    }
+    function testNestedLogsAfterChildDeadline() external {
+        vm.expectEmit(address(target)); emit Value(1);
+        relay.emitLater(target, true);
+    }
+
+    function testOnlyTemplates() external {
+        vm.expectEmit(); emit Value(1);
+        vm.expectEmit(); emit Value(1);
+        emit Value(1);
+    }
+
+    function testWrongOrder() external {
+        vm.expectEmit(); emit Value(1);
+        vm.expectEmit(); emit Value(2);
+        emit Value(2); emit Value(1);
+    }
+}
+'''
+
+LARGE_DEPLOYMENT = '''
+contract LargeCode { constructor() { assembly { return(0, 25000) } } }
+contract DeploymentTest {
+    function testLargeDeployment() external {
+        require(address(new LargeCode()).code.length == 25000);
+    }
+}
+'''
+
+INLINE_PROFILE = '''
+interface Vm { function expectRevert(bytes calldata reason) external; }
+
+/// forge-config: ci.allow_internal_expect_revert = true
+/// forge-config: default.allow_internal_expect_revert = false
+contract RevertProfileTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+
+    function testContractProfile() external { expectAndRevert(); }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    /// forge-config: ci.allow_internal_expect_revert = false
+    function testMethodProfile() external { expectAndRevert(); }
+
+    /// forge-config: default.allow_internal_expect_revert = false
+    /// forge-config: other.allow_internal_expect_revert = true
+    function testDefaultFallback() external { expectAndRevert(); }
+
+    function expectAndRevert() internal {
+        vm.expectRevert(bytes("expected"));
+        revert("expected");
+    }
+}
+'''
+
+
+def write_project(project, source):
+    (project / 'test').mkdir(parents=True)
+    (project / 'test' / 'Case.t.sol').write_text(
+        '// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.0;\n' + source)
+
+
+def run(compiler, project, env, *options, cwd=None):
+    return subprocess.run(
+        [compiler, 'test', '--json', '--no-cache', '--base-path', str(project), *options],
+        cwd=cwd or project, text=True, capture_output=True, env=env, timeout=90,
+    )
+
+
+def expect_outcomes(result, expected):
+    assert result.returncode == int(any(status != 'passed' for status in expected.values())), result
+    rows = {test['signature']: test['outcome'] for test in json.loads(result.stdout)['tests']}
+    assert {name: outcome['status'] for name, outcome in rows.items()} == expected, rows
+    return rows
+
+
+def check_events(compiler, project, env):
+    write_project(project, EVENTS)
+    rows = expect_outcomes(run(compiler, project, env), {
+        'testDirect()': 'passed',
+        'testBeforeChild()': 'passed',
+        'testSameFrameAndChild()': 'passed',
+        'testNested()': 'passed',
+        'testNestedTemplateHasWrongEmitter()': 'failed',
+        'testNestedActualHasRightEmitter()': 'passed',
+        'testRevertedTemplateIndexIsReusable()': 'passed',
+        'testRevertedMatchIndexIsReusable()': 'passed',
+        'testNestedOneActualLog()': 'failed',
+        'testNestedTwoActualLogs()': 'passed',
+        'testNestedForwardBroad()': 'passed',
+        'testNestedReverseBroad()': 'failed',
+        'testNestedForwardExact()': 'passed',
+        'testNestedReverseExact()': 'failed',
+        'testNestedLaterLogs()': 'passed',
+        'testNestedLogsAfterChildDeadline()': 'failed',
+        'testOnlyTemplates()': 'failed',
+        'testWrongOrder()': 'failed',
+    })
+    for name in ('testOnlyTemplates()', 'testWrongOrder()', 'testNestedTemplateHasWrongEmitter()', 'testNestedOneActualLog()'):
+        assert rows[name]['detail'] == 'ExpectedEventNotObserved', rows[name]
+
+
+def check_deployment_limit(compiler, project, env):
+    write_project(project, LARGE_DEPLOYMENT)
+    expected = {'testLargeDeployment()': 'passed'}
+    expect_outcomes(run(compiler, project, env), expected)
+    config = project / 'foundry.toml'
+    config.write_text('')
+    expect_outcomes(run(compiler, project, env), expected)
+    config.write_text('[profile.default]\ncode_size_limit = 24576\n')
+    expect_outcomes(run(compiler, project, env), {'testLargeDeployment()': 'failed'})
+
+
+def check_deployment_warnings(compiler, project, env):
+    payload = hashlib.shake_256(b'deployment size fixture').hexdigest(50_000)
+    write_project(project, '''
+import "./Checks.sol";
+contract Production is Payload { bool public constant IS_TEST = false; function touch() external {} }
+contract Invariants {
+    Production handler;
+    function setUp() external { uint unused; handler = new Production(); }
+    function invariant_ready() external view { require(address(handler) != address(0)); }
+}
+''')
+    header = '// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.0;\n'
+    (project / 'test/Checks.sol').write_text(header + '''
+import "../src/Payload.sol";
+abstract contract BaseCase { function testInherited() external pure {} }
+contract Checks is BaseCase, Payload {}
+''')
+    (project / 'src').mkdir()
+    (project / 'src/Payload.sol').write_text(header + '''
+abstract contract Payload {
+    function payload() external pure returns (bytes memory) { return hex"PAYLOAD"; }
+}
+contract Inspector is Payload { bool public IS_SCRIPT = false; function testConnection() external pure {} }
+abstract contract ForgeBase { bool public IS_TEST = true; }
+contract Symbolic is ForgeBase, Payload { function check_value() external pure {} }
+abstract contract ScriptBase { bool public IS_SCRIPT = true; }
+contract Deploy is ScriptBase { function run() external returns (Inspector) { return new Inspector(); } }
+'''.replace('PAYLOAD', payload))
+    # Without metadata, the invariant catalog compiles runtime code for every contract.
+    args = ('--no-cbor-metadata', '--invariant-runs', '1', '--invariant-depth', '1')
+    serial = run(compiler, project, env, *args)
+    expect_outcomes(serial, {'testInherited()': 'passed', 'invariant_ready()': 'passed'})
+    (project / 'oksolc.toml').write_text('parallel = true\njobs = 2\n')
+    filtered = run(compiler, project, env, *args, '--match-contract', 'Invariants')
+    expect_outcomes(filtered, {'invariant_ready()': 'passed'})
+    for result in (serial, filtered):
+        warnings = [w for w in result.stderr.split('Warning: ') if w.startswith(('Contract code size', 'Contract initcode size'))]
+        expected = {(name, kind) for name in ('Production', 'Inspector') for kind in ('code', 'initcode')}
+        assert len(warnings) == len(expected), result.stderr
+        assert {(re.search(r'\| contract (\w+)', w)[1], w.split()[1]) for w in warnings} == expected, result.stderr
+        assert 'Unused local variable' in result.stderr, result.stderr
+
+    compiled = subprocess.run([compiler, 'compile', '--no-cache', '--solc-version', '0.8.36', 'test/Case.t.sol'],
+                              cwd=project, env=env, text=True, capture_output=True, check=True, timeout=90)
+    warnings = json.loads(compiled.stdout)['errors']
+    for name in ('Production', 'Inspector', 'Checks', 'Symbolic', 'Invariants', 'Deploy'):
+        codes = {w['errorCode'] for w in warnings if f'contract {name} ' in w['formattedMessage']}
+        assert {'5574', '3860'} <= codes, (name, codes)
+
+
+def check_warning_output(compiler, project, env):
+    write_project(project, '''
+import "../lib/Vendor.sol";
+import "../lib-extra/Own.sol";
+import "../fixtures/Hidden.sol";
+import "Included.sol";
+contract Cases {
+    uint n;
+    function testFirst() external { require(n == 0); }
+    function testSecond() external { require(n == 0); }
+    function testPure() external { require(1 == 1); }
+}
+''')
+    (project / '.git').mkdir()
+    header = '// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.0;\n'
+    for directory, name in [('lib', 'Vendor'), ('lib-extra', 'Own'), ('fixtures', 'Hidden')]:
+        folder = project / directory
+        folder.mkdir()
+        (folder / f'{name}.sol').write_text(header + f'contract {name} {{ function f() external pure {{ uint unused; }} }}')
+    hidden = project / 'fixtures/Hidden.sol'
+    included = project / 'lib/Included.sol'
+    included.write_text(header + 'contract Included { function f() external pure { uint unused; } }')
+    config = project / 'foundry.toml'
+    config.write_text('[profile.default]\nignored_warnings_from = ["./lib/", ' + json.dumps(str(hidden)) +
+                      ']\n[profile.ci]\nignored_warnings_from = []\n')
+
+    def execute(*args, profile='default'):
+        return subprocess.run([compiler, 'test', '--base-path', str(project), '--include-path', str(project / 'lib'), *args],
+                              cwd=project / 'test', env={**env, 'FOUNDRY_PROFILE': profile},
+                              text=True, capture_output=True, timeout=90)
+
+    view = 'Function state mutability can be restricted to view'
+    compact = execute()
+    assert compact.returncode == 0 and '2 functions can be marked view' in compact.stderr, compact
+    assert view not in compact.stderr and 'can be restricted to pure' in compact.stderr, compact
+    verbose = execute('--verbose')
+    result = execute('--json')
+    assert 'Compile cached' in verbose.stdout and verbose.stderr.count(view) == result.stderr.count(view) == 2, verbose
+    assert json.loads(result.stdout)['summary']['passed'] == 3, result
+    for output in (compact, verbose, result):
+        assert 'lib-extra/Own.sol' in output.stderr and 'lib/Vendor.sol' not in output.stderr and 'fixtures/Hidden.sol' not in output.stderr
+        assert 'Included.sol' not in output.stderr, output
+    unfiltered = execute('--verbose', profile='ci')
+    assert unfiltered.returncode == 0 and 'lib/Vendor.sol' in unfiltered.stderr and 'fixtures/Hidden.sol' in unfiltered.stderr
+    assert 'Compile cached' in execute().stdout
+
+    # The same source-unit name and bytes can resolve to a different file.
+    shadow = project / included.name
+    shadow.write_bytes(included.read_bytes())
+    assert 'Included.sol' in execute().stderr
+    assert 'Compile cached' in execute().stdout
+    shadow.unlink()
+    assert 'Included.sol' not in execute().stderr
+
+    vendor = project / 'lib/Vendor.sol'
+    # Hidden diagnostics must not exhaust the compiler's 256-warning limit.
+    locals_ = ''.join(f'uint unused{i};' for i in range(270))
+    vendor.write_text(header + 'contract Vendor { function f() external pure {' + locals_ + '} }')
+    noisy = execute()
+    assert noisy.returncode == 0 and 'lib-extra/Own.sol' in noisy.stderr and '256 warnings' not in noisy.stderr, noisy
+    vendor.write_text(header + 'contract Vendor { function f() external { missing(); } }')
+    broken = execute('--json')
+    assert broken.returncode == 1 and json.loads(broken.stdout)['compile_errors'] and 'lib/Vendor.sol' in broken.stderr, broken
+
+
+def check_gas_limit(compiler, project, env):
+    write_project(project, '''
+contract GasTest {
+    constructor() { require(gasleft() > 30_000_000); }
+    function testGasBudget() external view {
+        require(block.gaslimit == 1_073_741_824 && gasleft() > 30_000_000);
+    }
+}
+''')
+    expect_outcomes(run(compiler, project, env), {'testGasBudget()': 'passed'})
+    rows = expect_outcomes(run(compiler, project, env, '--gas-limit', '30000000'), {'testGasBudget()': 'failed'})
+    assert rows['testGasBudget()']['phase'] == 'deploy', rows
+
+
+def check_inline_profile(compiler, project, env):
+    write_project(project, INLINE_PROFILE)
+    (project / 'foundry.toml').write_text('[profile.ci]\noptimizer_runs = 201\n')
+    expect_outcomes(run(compiler, project, dict(env, FOUNDRY_PROFILE='ci')), {
+        'testContractProfile()': 'passed',
+        'testMethodProfile()': 'failed',
+        'testDefaultFallback()': 'failed',
+    })
+    expect_outcomes(run(compiler, project, env), {
+        'testContractProfile()': 'failed',
+        'testMethodProfile()': 'passed',
+        'testDefaultFallback()': 'failed',
+    })
+
+
+def check_optimizer_report(compiler, project, env):
+    write_project(project, 'contract ReportTest { function testBasic() external pure {} }')
+    invalid = run(compiler, project, env, '--profile-optimizer', '-')
+    assert invalid.returncode == 1 and not invalid.stdout, invalid
+    assert 'InvalidProfilePath' in invalid.stderr, invalid
+
+    report = project / 'optimizer.json'
+    result = run(compiler, project, env, '--profile-optimizer', str(report))
+    expect_outcomes(result, {'testBasic()': 'passed'})
+    assert json.loads(report.read_text())
+
+
+def check_reporting_and_overlap(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function getCode(string calldata) external returns (bytes memory);
+    function readFile(string calldata) external returns (string memory);
+    function skip(bool, string calldata) external;
+}
+interface Console { function log(string calldata) external view; }
+contract UnitTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    function testPass() external view {
+        Console(0x000000000000000000636F6e736F6c652e6c6f67).log("test log");
+    }
+    function testSkip() external { vm.skip(true, "fixture skipped"); }
+    function testResources() external {
+        require(vm.getCode("Handler").length != 0);
+        require(keccak256(bytes(vm.readFile("fixture.txt"))) == keccak256("ready"));
+    }
+}
+contract FuzzTest {
+    function testCounterexample(uint256 value) external {
+        Vm vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+        require(vm.getCode("SiblingDependency").length != 0);
+        require(value < 1, "out of range");
+    }
+}
+contract Handler {
+    uint256 public count;
+    function increment() external { count++; }
+}
+contract InvariantTest {
+    Handler handler;
+    function setUp() external { handler = new Handler(); }
+    function invariant_count() external view { require(handler.count() <= 4); }
+}
+''')
+    (project / 'test' / 'Sibling.sol').write_text('contract SiblingDependency {}')
+    (project / 'fixture.txt').write_text('ready')
+    (project / 'oksolc.toml').write_text('parallel = true\njobs = 3\n')
+    options = ('--allow-read', '.', '--fuzz-seed', '12', '--fuzz-runs', '8',
+               '--invariant-runs', '4', '--invariant-depth', '4')
+    baseline = run(compiler, project, env, *options)
+    overlapping = run(compiler, project, env, *options, '--overlap')
+    ordered_logs = run(compiler, project, env, *options, '--overlap', '--show-logs')
+    expected = {'testPass()': 'passed', 'testSkip()': 'skipped', 'testResources()': 'passed',
+                'testCounterexample(uint256)': 'failed', 'invariant_count()': 'passed'}
+    expect_outcomes(baseline, expected)
+    for result in (overlapping, ordered_logs):
+        expect_outcomes(result, expected)
+        for key in ('tests', 'summary', 'passed', 'compile_errors'):
+            assert json.loads(result.stdout)[key] == json.loads(baseline.stdout)[key], result
+        assert '\x1b' not in result.stdout + result.stderr, result
+    assert 'console test log' in ordered_logs.stderr, ordered_logs
+
+    command = [compiler, 'test', '--no-cache', *options, '--allow-read', '--', '--test-env', 'PRIVATE=test-marker']
+    preview = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True, timeout=90)
+    assert preview.returncode == 1, preview
+    assert '3 passed, 1 failed, 1 skipped' in preview.stdout, preview
+    assert re.search(r'Compile finished in \d{2}:\d{2} ', preview.stdout), preview
+    assert re.search(r'\d{2}:\d{2} total\n', preview.stdout), preview
+    assert re.search(r'first result at \d{2}:\d{2}\n', preview.stdout), preview
+    assert 'out of range' in preview.stdout and 'counterexample 0x' in preview.stdout, preview
+    assert "--rerun 'test/Case.t.sol:FuzzTest.testCounterexample(uint256)' --fuzz-seed 0xc" in preview.stdout, preview
+    assert 'PRIVATE=test-marker' not in preview.stdout, preview
+    assert 'peak test workers' in preview.stdout and '  PASS  ' not in preview.stdout, preview
+    assert 'Compile (up to 3 workers)' in preview.stderr and 'Test 5 cases' in preview.stderr, preview
+    assert '\x1b' not in preview.stdout + preview.stderr, preview
+    rerun = next(line.removeprefix('  Rerun  ') for line in preview.stdout.splitlines() if line.startswith('  Rerun  '))
+    replay = subprocess.run([compiler, *shlex.split(rerun)[1:], '--json'], cwd=project,
+                            env=env, text=True, capture_output=True, timeout=90)
+    replayed = expect_outcomes(replay, {'testCounterexample(uint256)': 'failed'})
+    original = expect_outcomes(baseline, expected)
+    assert replayed['testCounterexample(uint256)'] == original['testCounterexample(uint256)'], replay
+
+    verbose = subprocess.run([*command, '--verbose', '--no-progress'], cwd=project,
+                             env=env, text=True, capture_output=True, timeout=90)
+    assert 'UnitTest  test/Case.t.sol' in verbose.stdout and '  PASS  testPass()' in verbose.stdout, verbose
+    assert '  SKIP  testSkip()' in verbose.stdout and 'fixture skipped' in verbose.stdout, verbose
+    assert 'Compile (up to' not in verbose.stderr and 'Test 5 cases' not in verbose.stderr, verbose
+
+    (project / 'test' / 'Broken.sol').write_text('contract Broken { function mistake( }')
+    blocked = run(compiler, project, env, '--overlap', *options)
+    document = json.loads(blocked.stdout)
+    assert blocked.returncode == 1 and document['compile_errors'] and not document['tests'], blocked
+
+
+def check_rerun_failed(compiler, project, env):
+    write_project(project, """
+contract SuiteA {
+    function testSame() public pure { revert(); }
+    function testOverload() public pure {}
+    function testOverload(uint256) public pure { revert(); }
+}
+contract RetryTarget { uint public value; function bump() external { ++value; } }
+contract SuiteB {
+    RetryTarget target;
+    function setUp() public { target = new RetryTarget(); }
+    function testSame() public pure {}
+    function testOther() public pure { revert(); }
+    function invariant_broken() public pure { revert(); }
+}
+""")
+    (project / '.git').mkdir()
+    (project / 'oksolc.toml').write_text('parallel = true\njobs = 3\n')
+    config = project.parent / 'retry-config/oksolc'
+    config.mkdir(parents=True)
+    (config / 'config.toml').write_text('cache = true\n')
+    env = {**env, 'XDG_CONFIG_HOME': str(config.parent)}
+
+    def execute(*args, cwd=project, profile=None):
+        environment = env.copy()
+        environment.pop('FOUNDRY_PROFILE', None)
+        if profile is not None:
+            environment['FOUNDRY_PROFILE'] = profile
+        return subprocess.run([compiler, 'test', *args], cwd=cwd, env=environment, text=True, capture_output=True, timeout=90)
+
+    def cases(result):
+        return {(r['contract'], r['signature']): r['outcome'] for r in json.loads(result.stdout)['tests']}
+
+    missing = execute('--rerun-failed')
+    assert missing.returncode == 1 and 'Run oksolc test once' in missing.stderr, missing
+    source = project / 'test/Case.t.sol'
+    original = source.read_text()
+    initial = execute('--json', '--match-contract', 'Suite', '--optimizer-runs', '12', '--fuzz-seed', '17',
+                      '--invariant-runs', '1', '--invariant-depth', '1', '--allow-read', 'test',
+                      '--test-env', 'PRIVATE=history-secret', 'test/Case.t.sol', profile='ci')
+    assert initial.returncode == 1, initial
+    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    history = Path(env['XDG_CACHE_HOME']) / 'oksolc/projects-v2' / key / 'last-test-failures-v1.json'
+    assert 'history-secret' not in history.read_text()
+    other = project.parent / 'independent-project'
+    (other / '.git').mkdir(parents=True)
+    unrelated = execute('--rerun-failed', cwd=other)
+    assert unrelated.returncode == 1 and 'Run oksolc test once' in unrelated.stderr, unrelated
+    failed = {key: row for key, row in cases(initial).items() if row['status'] == 'failed'}
+    assert set(failed) == {('SuiteA', 'testSame()'), ('SuiteA', 'testOverload(uint256)'),
+                           ('SuiteB', 'testOther()'), ('SuiteB', 'invariant_broken()')}, initial
+    retry = execute('--rerun-failed', '--verbose', cwd=source.parent)
+    assert retry.returncode == 1 and 'Compile cached' in retry.stdout and 'Tests  4 failed' in retry.stdout, retry
+    exact = next(line for line in retry.stdout.splitlines() if line.startswith('  Rerun  '))
+    assert '--rerun-failed' not in exact and 'FOUNDRY_PROFILE=ci' in exact and '--allow-read test' in exact, exact
+    assert cases(execute('--rerun-failed', '--json')) == failed
+
+    source.write_text(original + '\ncontract Broken {')
+    broken = execute('--rerun-failed', '--json')
+    assert broken.returncode == 1 and json.loads(broken.stdout)['compile_errors'], broken
+    source.write_text(original)
+    assert cases(execute('--rerun-failed', '--overlap', '--no-cache', '--json')) == failed
+
+    source.write_text(original.replace('revert();', ''))
+    fixed = execute('--rerun-failed', '--json')
+    assert fixed.returncode == 0 and set(cases(fixed)) == set(failed), fixed
+    source.write_text('invalid Solidity')
+    empty = execute('--rerun-failed', '--json')
+    report = json.loads(empty.stdout)
+    assert empty.returncode == 0 and report['passed'] and not report['tests'] and report['timings']['compile_ns'] == 0, empty
+    conflict = execute('--rerun-failed', '--rerun', 'test/Case.t.sol:SuiteA.testSame()')
+    assert conflict.returncode == 1 and 'Choose either' in conflict.stderr, conflict
+
+
+def check_warm_progress(compiler, project, env):
+    write_project(project, '''
+import "../Value.sol";
+contract CachedTest { function testImport() external pure { require(Value.get() == 1); } }
+''')
+    (project / '.git').mkdir()
+    dependency = project / 'Value.sol'
+    dependency.write_text('library Value { function get() internal pure returns (uint256) { return 1; } }')
+    command = [compiler, 'test', '--overlap', '--test-jobs', '2']
+
+    def execute():
+        return subprocess.run(command, cwd=project, env=env, text=True, capture_output=True, timeout=90)
+
+    cold, warm = execute(), execute()
+    assert cold.returncode == warm.returncode == 0, (cold, warm)
+    assert 'Compile finished' in cold.stdout and 'Compile cached' in warm.stdout, (cold, warm)
+    dependency.write_text(dependency.read_text().replace('return 1', 'return 2'))
+    changed = execute()
+    assert changed.returncode == 1 and 'Compile finished' in changed.stdout, changed
+    assert '1 failed' in changed.stdout, changed
+
+
+def terminal_run(command, project, env, *, stream):
+    """Give only the selected stream a terminal and capture both independently."""
+    import errno
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+    import time
+
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
+        with subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.DEVNULL,
+                              stdout=slave if stream == 'stdout' else subprocess.PIPE,
+                              stderr=slave if stream == 'stderr' else subprocess.PIPE) as child:
+            os.close(slave)
+            slave = None
+            captures = bytearray()
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline and select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break  # The child closed the terminal.
+                    raise
+                if not chunk:
+                    break
+                captures.extend(chunk)
+            if child.poll() is None and time.monotonic() >= deadline:
+                child.kill()
+            stdout, stderr = child.communicate(timeout=10)
+            return child.returncode, bytes(captures), stderr if stream == 'stdout' else stdout
+    finally:
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+
+
+def check_terminal_progress(compiler, project, env):
+    if os.name != 'posix':
+        return
+    write_project(project, '''
+contract CampaignTest {
+    function testCampaign(uint256 value) external pure {
+        for (uint256 i; i < 2_048; ++i) value = uint256(keccak256(abi.encode(value, i)));
+        assert(value != 42);
+    }
+}
+''')
+    color_env = dict(env, TERM='xterm-256color')
+    color_env.pop('NO_COLOR', None)
+    command = [compiler, 'test', '--base-path', str(project), '--no-cache', '--fuzz-runs', '1024']
+    code, captures, stdout = terminal_run(command, project, color_env, stream='stderr')
+    assert code == 0, (stdout, captures[-2000:])
+    assert re.search(rb'Compile \[##########\] done  \d{2}:\d{2} ', captures), captures[-2000:]
+    assert re.search(rb'Test\s+\[[.#]+\]\s+0/1', captures), captures[-2000:]
+    assert b'CampaignTest.testCampaign(uint256)' in captures, captures[-2000:]
+    assert b'1 passed' in stdout and b'\x1b' not in stdout, stdout
+
+    short = [compiler, 'test', '--base-path', str(project), '--no-cache', '--no-progress', '--fuzz-runs', '1']
+    code, report, stderr = terminal_run(short, project, color_env, stream='stdout')
+    assert code == 0 and b'\x1b[32m1 passed' in report and b'\x1b' not in stderr, (report, stderr)
+    for override in ({'NO_COLOR': '1'}, {'TERM': 'dumb'}):
+        code, report, _ = terminal_run(short, project, dict(color_env, **override), stream='stdout')
+        assert code == 0 and b'1 passed' in report and b'\x1b' not in report, report
+    code, document, _ = terminal_run([*short, '--json'], project, color_env, stream='stdout')
+    assert code == 0 and json.loads(document) and b'\x1b' not in document, document
+    code, error, stdout = terminal_run([compiler, 'test', '--bad-flag'], project, color_env, stream='stderr')
+    assert code == 1 and b'\x1b[31mError' in error and b'--bad-flag' in error, error
+    assert not stdout and len(error.splitlines()) == 1, (stdout, error)
+    code, help_text, _ = terminal_run([compiler, 'test', '--help'], project, color_env, stream='stdout')
+    assert code == 0 and b'usage: oksolc test' in help_text and b'\x1b' in help_text, help_text
+
+
+def check_shared_failures(compiler, project, env):
+    write_project(project, '''
+interface Vm { function readFile(string calldata) external returns (string memory); }
+contract FixtureTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    function setUp() external { vm.readFile("fixture.txt"); }
+    function testFirst() external pure {}
+    function testSecond() external pure {}
+}
+contract GasTest {
+    constructor() { assembly { mstore(0xffffffff, 1) } }
+    function testFirst() external pure {}
+    function testSecond() external pure {}
+}
+contract IndependentTest {
+    function testFirst() external pure { revert("out_of_gas"); }
+    function testSecond() external pure { revert("out_of_gas"); }
+}
+''')
+    (project / 'fixture.txt').write_text('ready')
+    cmd = [compiler, 'test', '--base-path', str(project), '--no-cache', '--no-progress',
+           '--gas-limit', '30000000', '--allow-read', 'test']
+
+    def run_text(*args):
+        return subprocess.run([*cmd, *args], cwd=project, env=env, text=True,
+                              capture_output=True, timeout=90)
+
+    plain = run_text()
+    assert plain.returncode == 1, plain
+    assert plain.stdout.count('2 tests blocked') == 2 and plain.stdout.count('out of gas  ·  30,000,000 gas') == 1, plain
+    assert plain.stdout.count('file read denied') == 1 and 'vm.readFile' in plain.stdout, plain
+    assert '--allow-read' in plain.stdout and '--fuzz-seed 0x0' not in plain.stdout, plain
+    assert plain.stdout.count('out_of_gas') == 2 and plain.stdout.count('  Rerun  ') == 3, plain
+    assert '4 failed, 2 unsupported' in plain.stdout, plain
+    verbose = run_text('--verbose')
+    assert verbose.returncode == 1 and verbose.stdout.count('  Rerun  ') == 6, verbose
+    document = json.loads(run_text('--json').stdout)
+    assert len(document['tests']) == 6 and document['summary']['unsupported'] == 2, document
+    for row in document['tests']:
+        if row['contract'] in ('GasTest', 'IndependentTest'):
+            assert row['outcome']['detail'] == 'out_of_gas', row
+    permitted = run_text('--match-contract', 'FixtureTest', '--allow-read', 'fixture.txt')
+    assert permitted.returncode == 0 and '2 passed' in permitted.stdout, permitted
+
+
+def check_file_read_defaults(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function readFile(string calldata) external view returns (string memory);
+    function readFileBinary(string calldata) external view returns (bytes memory);
+    function getCode(string calldata) external returns (bytes memory);
+}
+contract FileTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    function testText() external view {
+        require(keccak256(bytes(vm.readFile("root.txt"))) == keccak256("ready"));
+    }
+    function testBinary() external view {
+        require(keccak256(vm.readFileBinary("fixtures/nested/input.bin")) == keccak256(hex"ff00"));
+    }
+    function testOutsideArtifact() external { vm.getCode("../outside.json"); }
+}
+''')
+    fixtures = project / 'fixtures'
+    (fixtures / 'nested').mkdir(parents=True)
+    (fixtures / 'nested/input.bin').write_bytes(b'\xff\x00')
+    (project / 'root.txt').write_text('ready')
+    (project.parent / 'outside.json').write_text('{"bytecode":{"object":"60"}}')
+    unrelated = project.parent / 'other'
+    unrelated.mkdir()
+
+    def check(cwd, text, binary, *options):
+        result = run(compiler, project, env, '--include-path', str(project.parent), *options, cwd=cwd)
+        rows = expect_outcomes(result, {'testText()': text, 'testBinary()': binary, 'testOutsideArtifact()': 'unsupported'})
+        for outcome in rows.values():
+            if outcome['status'] == 'unsupported':
+                assert outcome['detail'].startswith('TestFileReadDenied'), outcome
+
+    check(project, 'passed', 'passed')
+    check(project.parent, 'passed', 'passed')
+    check(fixtures, 'unsupported', 'passed')
+    check(unrelated, 'unsupported', 'unsupported')
+    check(fixtures, 'passed', 'unsupported', '--allow-read', 'root.txt')
+    check(unrelated, 'passed', 'passed', '--allow-read', '.')
+    if os.name == 'posix':
+        (fixtures / 'nested/input.bin').unlink()
+        (fixtures / 'nested/input.bin').symlink_to(project / 'root.txt')
+        check(fixtures, 'unsupported', 'unsupported')
+
+
+def check_halmos_discovery(compiler, project, env):
+    directory = project / 'src/test/halmos'
+    directory.mkdir(parents=True)
+    (project / 'foundry.toml').write_text('[profile.default]\ntest = "src/test"\n')
+    (directory / 'Mixed.t.sol').write_text('''contract Mixed {
+        function check_symbolic(uint256 n) public pure { assert(n == 42); }
+        function testConcrete() public pure {}
+    }''')
+    expect_outcomes(run(compiler, project, env), {'testConcrete()': 'passed'})
+
+
+def main():
+    compiler = str(Path(sys.argv[1]).resolve())
+    with tempfile.TemporaryDirectory(prefix='oksolc-native-test-') as directory:
+        root = Path(directory).resolve()
+        env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'),
+                   XDG_CACHE_HOME=str(root / 'cache'), FOUNDRY_PROFILE='default')
+        env.pop('OKSOLC_CACHE_AUTH_KEY', None)
+        config_home = Path(env['XDG_CONFIG_HOME']) / 'oksolc'
+        config_home.mkdir(parents=True, exist_ok=True)
+        (config_home / 'config.toml').write_text('cache = true\n')
+        check_events(compiler, root / 'events', env)
+        check_deployment_limit(compiler, root / 'deployment', env)
+        check_deployment_warnings(compiler, root / 'deployment-warnings', env)
+        check_warning_output(compiler, root / 'warning-output', env)
+        check_gas_limit(compiler, root / 'gas', env)
+        check_inline_profile(compiler, root / 'profiles', env)
+        check_optimizer_report(compiler, root / 'optimizer', env)
+        check_reporting_and_overlap(compiler, root / 'reporting', env)
+        check_terminal_progress(compiler, root / 'terminal', env)
+        check_shared_failures(compiler, root / 'shared', env)
+        check_file_read_defaults(compiler, root / 'reads', env)
+        check_halmos_discovery(compiler, root / 'halmos', env)
+        check_rerun_failed(compiler, root / 'retry', env)
+        check_warm_progress(compiler, root / 'warm', env)
+
+
+if __name__ == '__main__':
+    main()

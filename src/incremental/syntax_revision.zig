@@ -17,6 +17,7 @@ pub const H256 = FixedHash.H256;
 
 pub const SyntaxCompleteness = enum {
     parsed,
+    truncated_diagnostics,
     failed,
 };
 
@@ -30,6 +31,7 @@ pub const SyntaxSource = struct {
     evm_version: EVMVersion,
     completeness: SyntaxCompleteness,
     parse_diagnostics: []Diagnostics.Diagnostic,
+    warnings_ignored: bool = false,
     parsed: Parser.ParseResult,
 
     pub fn create(

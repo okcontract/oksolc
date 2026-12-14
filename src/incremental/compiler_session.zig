@@ -252,11 +252,12 @@ pub const CompilerSession = struct {
             request,
         );
 
-        // Progress is always observable.
+        // Progress and native test artifact publication are always observable.
         // Solidity may consult a source loader for imports even when every
         // source entry has inline content. Other languages can observe it
         // through explicit source URLs.
         if (request.progress != null or
+            (request.native_test_selection != null and request.native_test_selection.?.artifact_sink != null) or
             (request.source_loader != null and requestMayObserveSourceLoader(
                 allocator,
                 request.input,
@@ -420,6 +421,7 @@ fn exactResponseReference(
     );
     key_builder.addInputBytes(request.solc_version.number());
     key_builder.addInputBytes(request.input);
+    if (request.native_test_selection) |selection| key_builder.addNativeTestSelection(selection);
     return .{
         .kind = .exact_response,
         .key = key_builder.finish(),

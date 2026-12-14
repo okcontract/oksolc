@@ -485,6 +485,7 @@ pub const Dispatcher = struct {
                 object_optimizer,
                 backend_cache,
                 &revision,
+                request.native_test_selection,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.YulAstAssertion => return ownedOutput(allocator, responses.yul_ast_assertion),
@@ -520,7 +521,8 @@ fn compilerReadCallback(
             false,
             "File not supplied initially.",
         );
-    const result = loader.read(allocator, kind, data) catch |err| switch (err) {
+    var lookup_root: ?[]const u8 = null;
+    const result = loader.readWithRoot(allocator, kind, data, &lookup_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidPath => return ReadFile.ReadCallback.Result.init(
             allocator,
@@ -535,11 +537,11 @@ fn compilerReadCallback(
     };
     defer result.deinit(allocator);
     return switch (result) {
-        .contents => |contents| ReadFile.ReadCallback.Result.init(
-            allocator,
-            true,
-            contents,
-        ),
+        .contents => |contents| success: {
+            var response = try ReadFile.ReadCallback.Result.init(allocator, true, contents);
+            response.lookup_root = lookup_root;
+            break :success response;
+        },
         .failure => |message| ReadFile.ReadCallback.Result.init(
             allocator,
             false,

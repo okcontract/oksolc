@@ -38,6 +38,15 @@ pub const SourceLoader = struct {
         kind: []const u8,
         data: []const u8,
     ) SourceReadError!SourceReadResult,
+    /// Filesystem loaders can also return the directory used to resolve the
+    /// source name. The directory is borrowed for the lifetime of the loader.
+    read_with_root_fn: ?*const fn (
+        context: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        kind: []const u8,
+        data: []const u8,
+        lookup_root: *?[]const u8,
+    ) SourceReadError!SourceReadResult = null,
 
     pub fn read(
         self: SourceLoader,
@@ -46,6 +55,18 @@ pub const SourceLoader = struct {
         data: []const u8,
     ) SourceReadError!SourceReadResult {
         return self.read_fn(self.context, allocator, kind, data);
+    }
+
+    pub fn readWithRoot(
+        self: SourceLoader,
+        allocator: std.mem.Allocator,
+        kind: []const u8,
+        data: []const u8,
+        lookup_root: *?[]const u8,
+    ) SourceReadError!SourceReadResult {
+        lookup_root.* = null;
+        if (self.read_with_root_fn) |read_fn| return read_fn(self.context, allocator, kind, data, lookup_root);
+        return self.read(allocator, kind, data);
     }
 };
 
@@ -61,12 +82,14 @@ pub const ProgressStage = enum {
 };
 
 /// A borrowed, allocation-free progress update. `item_name` remains valid only
-/// for the duration of the callback.
+/// for the duration of the callback. During semantic analysis it names the pass
+/// whose completed source count is being reported.
 pub const ProgressUpdate = struct {
     stage: ProgressStage,
     completed_items: usize = 0,
     estimated_total_items: usize = 0,
     item_name: []const u8 = "",
+    active_workers: usize = 1,
 };
 
 /// Type-erased progress sink for frontends such as the CLI. Compiler behavior
@@ -85,6 +108,76 @@ pub const ProgressReporter = struct {
     }
 };
 
+/// A runnable suite after whole-project analysis and successful code generation.
+/// All fields borrow compiler storage for the duration of the callback.
+pub const NativeTestArtifact = struct {
+    source: []const u8,
+    name: []const u8,
+    abi: std.json.Value,
+    userdoc: std.json.Value,
+    method_identifiers: std.json.Value,
+    bytecode: std.json.Value,
+};
+
+pub const NativeTestArtifactSink = struct {
+    context: *anyopaque,
+    /// May run concurrently on compiler threads under revision locks. A sink
+    /// must copy anything it retains and return without waiting for a consumer.
+    ready: *const fn (*anyopaque, NativeTestArtifact) void,
+};
+
+/// Match source-unit names against normalized file and directory paths.
+pub const WarningPaths = struct {
+    project_root: []const u8 = "",
+    ignored: []const []const u8 = &.{},
+
+    pub fn ignores(self: WarningPaths, allocator: std.mem.Allocator, source: []const u8, lookup_root: ?[]const u8) !bool {
+        if (self.ignored.len == 0) return false;
+        const name = if (lookup_root != null and std.mem.startsWith(u8, source, "file://")) source["file://".len..] else source;
+        const path = try std.Io.Dir.path.resolveAlloc(allocator, &.{ lookup_root orelse self.project_root, name });
+        defer allocator.free(path);
+        for (self.ignored) |prefix| {
+            if (prefix.len == 0 or !std.mem.startsWith(u8, path, prefix)) continue;
+            if (path.len == prefix.len or std.Io.Dir.path.isSep(prefix[prefix.len - 1]) or
+                std.Io.Dir.path.isSep(path[prefix.len])) return true;
+        }
+        return false;
+    }
+};
+
+/// Replaces the Standard JSON output selection for a native Solidity test run.
+/// Only contracts declared in input sources are suite candidates.
+pub const NativeTestSelection = struct {
+    match_contract: ?[]const u8 = null,
+    match_test: ?[]const u8 = null,
+    invariants_enabled: bool = false,
+    artifact_sink: ?NativeTestArtifactSink = null,
+    warning_paths: WarningPaths = .{},
+    /// Discovered test sources omitted from the input by the contract filter.
+    /// Their contracts may still appear in the invariant catalog via imports.
+    filtered_sources: std.array_hash_map.String(void) = .empty,
+
+    pub fn isInvariant(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "invariant");
+    }
+
+    pub fn isTest(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "test") or isInvariant(name);
+    }
+
+    pub fn matchesSignature(filter: ?[]const u8, signature: []const u8) bool {
+        return isTest(signature) and
+            (filter == null or std.mem.find(u8, signature, filter.?) != null);
+    }
+
+    pub fn matchesContract(filter: ?[]const u8, allocator: std.mem.Allocator, source: []const u8, contract: []const u8) !bool {
+        const pattern = filter orelse return true;
+        const qualified = try allocator.print("{s}:{s}", .{ source, contract });
+        defer allocator.free(qualified);
+        return std.mem.find(u8, qualified, pattern) != null;
+    }
+};
+
 pub const Request = struct {
     /// Borrowed UTF-8 Standard Input JSON bytes. A terminator is not required.
     input: []const u8,
@@ -94,6 +187,7 @@ pub const Request = struct {
     io: ?std.Io = null,
     source_loader: ?SourceLoader = null,
     progress: ?ProgressReporter = null,
+    native_test_selection: ?NativeTestSelection = null,
 };
 
 pub const RequestLanguage = enum {
