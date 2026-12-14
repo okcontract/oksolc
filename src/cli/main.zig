@@ -119,11 +119,11 @@ const test_params = clap.parseParamsComptime(
     \\--no-cbor-metadata               Omit the bytecode metadata trailer.
     \\--gas-limit <GAS>               Gas budget per deployment or call (Foundry default: 1073741824).
     \\--code-size-limit <COUNT>        Runtime byte limit for test deployments (initcode limit is twice this).
-    \\--fuzz-runs <COUNT>              Accepted trials per parameterized test (default: 256, 0 disables).
+    \\--fuzz-runs <COUNT>              Accepted trials per parameterized test (default: 256). Zero marks selected fuzz tests unsupported (exit 1).
     \\--fuzz-max-rejects <COUNT>       Maximum rejected assumptions per test (default: 4096).
     \\--fuzz-seed <SEED>               Decimal or hexadecimal 64-bit seed (default: 0).
-    \\--invariant-runs <COUNT>         Independent invariant sequences (default: 256, 0 disables).
-    \\--invariant-depth <COUNT>        Calls per invariant sequence (default: 500).
+    \\--invariant-runs <COUNT>         Independent invariant sequences (default: 256). Zero marks selected invariants unsupported (exit 1).
+    \\--invariant-depth <COUNT>        Calls per invariant sequence (default: 500). Zero marks selected invariants unsupported (exit 1).
     \\--invariant-fail-on-revert       Fail when a handler call reverts.
     \\--test-jobs <COUNT>              Concurrent test workers (default: project jobs, or 1).
     \\--rerun <TEXT>                  Run the exact source:contract.signature case in the original project.

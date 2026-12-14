@@ -361,6 +361,22 @@ contract Cases {
     assert broken.returncode == 1 and json.loads(broken.stdout)['compile_errors'] and 'lib/Vendor.sol' in broken.stderr, broken
 
 
+def check_zero_limits(compiler, project, env):
+    write_project(project, '''
+contract Limits {
+    function testUnit() external pure {}
+    function testFuzz(uint256) external pure {}
+    function invariant_ok() external pure {}
+}
+''')
+    for flag in ('--invariant-runs', '--invariant-depth'):
+        expect_outcomes(run(compiler, project, env, '--fuzz-runs', '0', flag, '0'), {
+            'testUnit()': 'passed', 'testFuzz(uint256)': 'unsupported', 'invariant_ok()': 'unsupported',
+        })
+    expect_outcomes(run(compiler, project, env, '--match-test', 'testUnit', '--fuzz-runs', '0',
+                        '--invariant-runs', '0'), {'testUnit()': 'passed'})
+
+
 def check_gas_limit(compiler, project, env):
     write_project(project, '''
 contract GasTest {
@@ -799,6 +815,7 @@ def main():
         check_deployment_limit(compiler, root / 'deployment', env)
         check_deployment_warnings(compiler, root / 'deployment-warnings', env)
         check_warning_output(compiler, root / 'warning-output', env)
+        check_zero_limits(compiler, root / 'limits', env)
         check_gas_limit(compiler, root / 'gas', env)
         check_remappings(compiler, root / 'remappings', env)
         check_inline_profile(compiler, root / 'profiles', env)

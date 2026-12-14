@@ -287,6 +287,10 @@ Use `--base-path PATH` to select another project or pass a specific source
 file. See `oksolc test --help` for campaign limits, seeds, filters, and worker
 settings.
 
+Setting `--fuzz-runs`, `--invariant-runs`, or `--invariant-depth` to zero
+marks the corresponding selected tests as `unsupported` and returns exit
+code 1. Use `--match-contract` or `--match-test` to run a subset instead.
+
 For RPC-backed tests, define an endpoint alias in `foundry.toml`.
 
 ```toml
