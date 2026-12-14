@@ -181,6 +181,21 @@ def main():
         (directory / "linked.sqlite").symlink_to(database)
         rejected = subprocess.run([cli, "browse", "--database", "linked.sqlite"], cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
         assert rejected.returncode != 0 and b"DatabaseUnavailable" in rejected.stderr
+        project = directory / "project"
+        project.mkdir()
+        (project / ".git").mkdir()
+        (project / "alias").symlink_to(directory, target_is_directory=True)
+        (project / ".oksolc").symlink_to(directory, target_is_directory=True)
+        for args in [
+            ["browse", "--database", "alias/redirected.sqlite"],
+            ["serve", "--browse", "--database", str(project / "alias/lib/redirected.sqlite")],
+            ["browse"],
+        ]:
+            rejected = subprocess.run([cli, *args], cwd=project, capture_output=True, timeout=10)
+            assert rejected.returncode != 0 and b"UnsafeOutputDirectory" in rejected.stderr, rejected
+        assert not (directory / "redirected.sqlite").exists()
+        assert not (directory / "lib/redirected.sqlite").exists()
+        assert not (directory / "browser.sqlite").exists()
         with browser(cli, directory, ["--request", "request.json", "--import-output", "output.json", "--database", database]) as port:
             assert data(port, "compilations")[0]["origin"] == "imported"
             assert request(port, "/api/output")[2] == output

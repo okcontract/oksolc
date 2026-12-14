@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0
 # Copyright (C) 2026 OKcontract Pte. Ltd.
 
-"""Exercise watch path validation through real atomic publication."""
+"""Exercise compiler, profiler and watch paths through real atomic publication."""
 
 import json
 import os
@@ -20,7 +20,8 @@ def main():
         "settings": {"outputSelection": {"*": {"*": ["abi"]}}},
     }).encode()
     with tempfile.TemporaryDirectory(prefix="oksolc-watch-paths-") as directory:
-        root = Path(directory).resolve()
+        root = Path(directory).resolve() / "project"
+        root.mkdir()
         source = root / "request.json"
         source.write_bytes(request)
         (root / "child").mkdir()
@@ -59,7 +60,33 @@ def main():
         os.link(source, root / "hard-link.json")
         run("hard-link.json", reject=False)
         assert source.stat().st_ino != (root / "hard-link.json").stat().st_ino
-    print("watch path aliases rejected; stdout, new outputs and distinct hard links preserved")
+
+        # All file-producing commands must check every existing parent before
+        # creating directories or replacing a file in that directory.
+        outside = root.parent / "reports"
+        (outside / "existing").mkdir(parents=True)
+        original = outside / "existing/output.json"
+        original.write_bytes(b"unchanged")
+        (root / "child/alias").symlink_to(outside, target_is_directory=True)
+        (root / "C.sol").write_text("contract C {}")
+        for arguments in [
+            ["compile", "-o", "child/alias/existing/output.json", "C.sol"],
+            ["standard-json", "-o", str(root / "child/alias/new/output.json"), "request.json"],
+            ["standard-json", "--profile-optimizer", "child/alias/profile.json", "request.json"],
+            ["watch", "--once", "-o", "child/alias/existing/output.json", "request.json"],
+            ["watch", "--once", "-o", "child/alias/../other.json", "request.json"],
+        ]:
+            result = subprocess.run([binary, "--no-cache", *arguments], cwd=root, env=env,
+                                    capture_output=True, timeout=30)
+            assert result.returncode != 0 and b"UnsafeOutputDirectory" in result.stderr, result
+            assert original.read_bytes() == b"unchanged"
+            assert not (outside / "new").exists() and not (outside / "profile.json").exists()
+            assert not (root.parent / "other.json").exists()
+
+        # Callers can still explicitly choose an external directory.
+        run(outside / "existing/output.json", reject=False)
+        run("../reports/created/output.json", reject=False)
+    print("output paths: aliases rejected, stdout, nested directories and explicit external outputs preserved")
 
 
 if __name__ == "__main__":

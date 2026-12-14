@@ -17,6 +17,7 @@ const toml = @import("toml");
 const browser_enabled = @import("cli_options").browser_enabled;
 const native_tests_enabled = @import("cli_options").native_tests_enabled;
 const ProjectSources = @import("project_sources.zig");
+const OutputPath = @import("output_path");
 const BrowserLive = @import("browser/live.zig").Status;
 
 const Profiler = solidity.libsolutil.profiler.Profiler;
@@ -1105,10 +1106,7 @@ fn browserDatabasePathAlloc(init: std.process.Init, explicit: ?[]const u8, base_
     defer init.gpa.free(project_root);
     const directory_path = try std.Io.Dir.path.join(init.gpa, &.{ project_root, ".oksolc" });
     defer init.gpa.free(directory_path);
-    var directory = try std.Io.Dir.cwd().createDirPathOpen(init.io, directory_path, .{
-        .open_options = .{ .follow_symlinks = false },
-        .permissions = secure_directory_permissions,
-    });
+    const directory = try OutputPath.openDirectory(init.io, directory_path, secure_directory_permissions);
     defer directory.close(init.io);
     return std.Io.Dir.path.join(init.gpa, &.{ directory_path, "browser.sqlite" });
 }
@@ -3410,10 +3408,9 @@ fn writeOutput(io: std.Io, path: ?[]const u8, bytes: []const u8) !void {
     if (path == null or std.mem.eql(u8, path.?, "-"))
         return std.Io.File.stdout().writeStreamingAll(io, bytes);
 
-    var output = try std.Io.Dir.cwd().createFileAtomic(io, path.?, .{
-        .make_path = true,
-        .replace = true,
-    });
+    const destination = try OutputPath.open(io, path.?, .default_dir);
+    defer destination.parent.close(io);
+    var output = try destination.parent.createFileAtomic(io, destination.name, .{ .replace = true });
     defer output.deinit(io);
     try output.file.writeStreamingAll(io, bytes);
     try output.replace(io);

@@ -5,6 +5,7 @@
 //! results under the same connection lock. Archive browsing freezes imports.
 const std = @import("std");
 const zqlite = @import("zqlite");
+const OutputPath = @import("output_path");
 const c = zqlite.c;
 const schema = @import("schema.zig");
 
@@ -29,29 +30,32 @@ pub const Store = struct {
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Store {
         if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidDatabasePath;
-        // SQLite NOFOLLOW also rejects symlinks in parent directories (including
-        // macOS /var). Resolve only the parent; the database leaf stays guarded.
-        const path_z = if (std.mem.eql(u8, path, ":memory:")) try allocator.dupeSentinel(u8, path, 0) else resolved: {
-            const parent = try std.Io.Dir.cwd().realPathFileAlloc(io, std.Io.Dir.path.dirname(path) orelse ".", allocator);
-            defer allocator.free(parent);
-            break :resolved try std.Io.Dir.path.joinZ(allocator, &.{ parent, std.Io.Dir.path.basename(path) });
-        };
-        defer allocator.free(path_z);
-        if (!std.mem.eql(u8, path, ":memory:")) {
+        const memory = std.mem.eql(u8, path, ":memory:");
+        const path_z = if (memory) try allocator.dupeSentinel(u8, path, 0) else resolved: {
+            const destination = try OutputPath.open(io, path, null);
+            defer destination.parent.close(io);
+            // SQLite needs a pathname. Obtain it from the directory handle,
+            // and create the private file relative to that same handle.
+            var parent: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const len = try destination.parent.realPath(io, &parent);
             const permissions = if (@hasDecl(std.Io.File.Permissions, "fromMode"))
                 std.Io.File.Permissions.fromMode(0o600)
             else
                 std.Io.File.Permissions.default_file;
-            const file = std.Io.Dir.cwd().createFile(io, path_z, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
+            const file = destination.parent.createFile(io, destination.name, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
                 error.PathAlreadyExists => null,
                 else => return err,
             };
             if (file) |created| created.close(io);
-        }
+            break :resolved try std.Io.Dir.path.joinZ(allocator, &.{ parent[0..len], destination.name });
+        };
+        defer allocator.free(path_z);
         // Preserve the failed-open handle for cleanup; the pinned zqlite open
         // helper does not yet close it. All SQL operations use zqlite.
         var raw: ?*c.sqlite3 = null;
-        const status = c.sqlite3_open_v2(path_z, &raw, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_NOFOLLOW | c.SQLITE_OPEN_FULLMUTEX | c.SQLITE_OPEN_EXRESCODE, null);
+        // Disk creation is confined to the guarded directory above.
+        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_NOFOLLOW | c.SQLITE_OPEN_FULLMUTEX | c.SQLITE_OPEN_EXRESCODE;
+        const status = c.sqlite3_open_v2(path_z, &raw, if (memory) flags | c.SQLITE_OPEN_CREATE else flags, null);
         if (status != c.SQLITE_OK) {
             if (raw) |handle| _ = c.sqlite3_close_v2(handle);
             return if (status == c.SQLITE_NOMEM) error.OutOfMemory else error.DatabaseUnavailable;

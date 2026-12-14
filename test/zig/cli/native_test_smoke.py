@@ -440,6 +440,11 @@ def check_optimizer_report(compiler, project, env):
     result = run(compiler, project, env, '--profile-optimizer', str(report))
     expect_outcomes(result, {'testBasic()': 'passed'})
     assert json.loads(report.read_text())
+    if os.name == 'posix':
+        (project / 'reports').symlink_to(project.parent, target_is_directory=True)
+        rejected = run(compiler, project, env, '--profile-optimizer', 'reports/redirected.json')
+        assert rejected.returncode == 1 and 'UnsafeOutputDirectory' in rejected.stderr, rejected
+        assert not (project.parent / 'redirected.json').exists()
 
 
 def check_reporting_and_overlap(compiler, project, env):

@@ -250,6 +250,11 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
     });
+    const output_path_module = b.createModule(.{
+        .root_source_file = b.path("src/cli/output_path.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const cli_options = b.addOptions();
     cli_options.addOption(bool, "browser_enabled", browser_enabled);
     cli_options.addOption(bool, "native_tests_enabled", okevm_enabled);
@@ -263,6 +268,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "solidity", .module = solidity_module },
             .{ .name = "toml", .module = toml_dependency.module("toml") },
             .{ .name = "zqlite", .module = zqlite_module },
+            .{ .name = "output_path", .module = output_path_module },
         },
     });
     cli_module.addOptions("cli_options", cli_options);
@@ -1328,6 +1334,7 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "output_path", .module = output_path_module },
             .{ .name = "zqlite", .module = zqlite_module },
             .{ .name = "solidity", .module = solidity_module },
         },

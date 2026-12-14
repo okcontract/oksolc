@@ -19,6 +19,8 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Reject symlinked parent directories for compiler and watch output,
+  optimizer profiles and browser databases.
 - Require a fresh browser access token for each launch. Open the private
   link printed by `oksolc browse` or `oksolc serve --browse`.
 - Bound historical source names in long-lived compiler sessions. A fresh

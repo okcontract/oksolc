@@ -239,6 +239,12 @@ Add `--progress` for terminal progress, or `--profile-optimizer FILE` to save
 compiler timings as JSON. Run `oksolc --help` or `oksolc <command> --help` for
 all options.
 
+Use real directories for `-o`, `--profile-optimizer`, and browser `--database`
+paths. The CLI rejects symlinks in parent directories, including during
+watch updates. To write outside the project, specify the destination
+directly. Output and profile files can use new directories. For an explicit
+database path, create the parent directory first.
+
 ## Use with Foundry
 
 Point your project’s `foundry.toml` at the built executable and enable the
