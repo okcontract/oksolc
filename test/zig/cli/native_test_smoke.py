@@ -401,6 +401,120 @@ contract PersistenceTest {
         assert rows['testNested(bool)']['fuzz']['runs'] == 8, rows
 
 
+def check_signed_transactions(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function deal(address, uint256) external;
+    function etch(address, bytes calldata) external;
+    function executeTransaction(bytes calldata) external returns (bytes memory);
+    function fee(uint256) external;
+    function txGasPrice(uint256) external;
+    function getNonce(address) external view returns (uint64);
+    function load(address, bytes32) external view returns (bytes32);
+}
+contract SignedTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    // Chain 31337, nonce zero. The 21k transaction sends one wei to 0xbeef.
+    address constant payer = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
+    bytes constant payment = hex"f86580843b9aca0082520894000000000000000000000000000000000000beef018082f4f5a0d29e2619e842e8aee74369f019733302746b0b0a2e1a9b384a31ccbec94855dca07c53793b91cb6cd962b9e762943f4bc71685bdcc957b59794bc4089344aa0c63";
+    // The 100k transaction calls 0x2345 with enough gas to write storage.
+    address constant sender = 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf;
+    bytes constant request = hex"f8628001830186a0940000000000000000000000000000000000002345808082f4f6a06fb79c0399752dd2247df5c4d98196823041bcff7d20d0fed52b14bcd0093706a03c422cfb91e0a65349e816ddb1a9ce0b1d7f7d1aa4d7ac2510649f1aa38ddcad";
+    address constant target = address(0x2345);
+    bytes constant revert42 = hex"6001600055602a60005260206000fd";
+
+    function setUp() external {
+        vm.deal(payer, 1 ether);
+        vm.deal(sender, 1 ether);
+    }
+    function testHalt() external {
+        vm.etch(address(0xbeef), hex"fe");
+        vm.executeTransaction(payment);
+    }
+    function testRevert() external {
+        vm.etch(target, revert42);
+        vm.executeTransaction(request);
+    }
+    function testCaughtHalt() external {
+        vm.etch(address(0xbeef), hex"6000");
+        try vm.executeTransaction(payment) { revert(); } catch (bytes memory reason) {
+            require(keccak256(reason) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.executeTransaction: transaction halted: OutOfGas")));
+        }
+        require(vm.getNonce(payer) == 1 && payer.balance == 1 ether && address(0xbeef).balance == 0);
+    }
+    function testCaughtRevert() public {
+        vm.etch(target, revert42);
+        try vm.executeTransaction(request) { revert(); } catch (bytes memory reason) {
+            require(keccak256(reason) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.executeTransaction: transaction reverted: 0x000000000000000000000000000000000000000000000000000000000000002a")));
+        }
+        require(vm.getNonce(sender) == 1 && sender.balance == 1 ether && vm.load(target, 0) == 0);
+    }
+    function testEnclosingRevert() external {
+        try this.testRevert() { revert(); } catch {}
+        require(vm.getNonce(sender) == 1 && target.code.length == 0);
+    }
+    function testValueOnly() external {
+        vm.deal(payer, 1);
+        vm.executeTransaction(payment);
+        require(payer.balance == 0 && address(0xbeef).balance == 1 && vm.getNonce(payer) == 1);
+    }
+    function testInsufficientValue() external {
+        vm.deal(payer, 0);
+        try vm.executeTransaction(payment) { revert(); } catch (bytes memory reason) {
+            require(keccak256(reason) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.executeTransaction: transaction execution failed: transaction validation error: lack of funds (0) for max fee (1)")));
+        }
+        require(vm.getNonce(payer) == 0 && address(0xbeef).balance == 0);
+    }
+    function testFeeEnvironment() external {
+        vm.fee(123 gwei);
+        // Return BASEFEE, GASPRICE and the sender balance during execution.
+        vm.etch(target, hex"486000523a602052333160405260606000f3");
+        (uint256 base, uint256 price, uint256 balance) =
+            abi.decode(vm.executeTransaction(request), (uint256, uint256, uint256));
+        require(base == 123 gwei && price == 1 && balance == 1 ether);
+        require(block.basefee == 123 gwei && sender.balance == 1 ether);
+    }
+    function testZeroPriceOverride() external {
+        vm.txGasPrice(0);
+        vm.etch(target, hex"3a60005260206000f3");
+        require(abi.decode(vm.executeTransaction(request), (uint256)) == 0);
+    }
+    function testRejectReplay() external {
+        vm.executeTransaction(payment);
+        try vm.executeTransaction(payment) { revert(); } catch (bytes memory reason) {
+            require(keccak256(reason) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.executeTransaction: transaction execution failed: transaction validation error: nonce 0 too low, expected 1")));
+        }
+        require(vm.getNonce(payer) == 1 && address(0xbeef).balance == 1);
+    }
+    function testSuccess() external {
+        vm.executeTransaction(payment);
+        require(address(0xbeef).balance == 1 && payer.balance == 1 ether - 1);
+        vm.etch(target, hex"6001600055602a60005260206000f3");
+        require(abi.decode(vm.executeTransaction(request), (uint256)) == 42);
+        require(vm.getNonce(sender) == 1 && uint256(vm.load(target, 0)) == 1);
+    }
+}
+''')
+    expected = {
+        'testHalt()': 'failed', 'testRevert()': 'failed',
+        'testCaughtHalt()': 'passed', 'testCaughtRevert()': 'passed',
+        'testEnclosingRevert()': 'passed', 'testSuccess()': 'passed',
+        'testValueOnly()': 'passed', 'testInsufficientValue()': 'passed',
+        'testFeeEnvironment()': 'passed', 'testZeroPriceOverride()': 'passed',
+        'testRejectReplay()': 'passed',
+    }
+    for mode in ('--isolate', '--no-isolate'):
+        rows = expect_outcomes(run(compiler, project, env, mode), expected)
+        assert rows['testHalt()']['detail'] == 'vm.executeTransaction: transaction halted: InvalidFEOpcode', rows
+        assert rows['testRevert()']['detail'] == f'vm.executeTransaction: transaction reverted: 0x{42:064x}', rows
+    for name in ('testHalt', 'testRevert'):
+        expect_outcomes(run(compiler, project, env, '--match-test', name), {name + '()': 'failed'})
+
+
 def check_events(compiler, project, env):
     write_project(project, EVENTS)
     rows = expect_outcomes(run(compiler, project, env), {
@@ -1163,6 +1277,7 @@ def main():
         (config_home / 'config.toml').write_text('cache = true\n')
         check_assertion_flags(compiler, root / 'assertions', env)
         check_persistent_writes(compiler, root / 'writes', env)
+        check_signed_transactions(compiler, root / 'transactions', env)
         check_events(compiler, root / 'events', env)
         check_deployment_limit(compiler, root / 'deployment', env)
         check_deployment_warnings(compiler, root / 'deployment-warnings', env)

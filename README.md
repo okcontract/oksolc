@@ -311,6 +311,12 @@ Changes made by `vm.deal`, `vm.setNonce`, and `vm.setNonceUnsafe` survive a
 caught call revert. Each test and fuzz trial still starts from its prepared
 fixture.
 
+`vm.executeTransaction` checks the signed nonce and gas limits, but charges
+no gas fees. The sender only needs to cover the transferred value. A rejected
+transaction leaves the nonce unchanged. If execution reverts or halts,
+the caller can catch `CheatcodeError(string)` and still sees the incremented
+sender nonce.
+
 The runner discovers Solidity suites under the configured test directory
 (default `test/`) and runs unit tests, fuzz tests and invariant campaigns.
 Use `--base-path PATH` to select another project or pass a specific source

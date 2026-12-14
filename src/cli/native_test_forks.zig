@@ -223,6 +223,7 @@ pub const Forks = struct {
         try tx.exchangeTestState(&from.state, &to.state, persistent);
         fixture.environment = to.block.env;
         fixture.environment.gas_price = from.block.env.gas_price;
+        fixture.environment.gas_price_overridden = from.block.env.gas_price_overridden;
         fixture.block_hash_head = to.block.hash_head;
     }
 

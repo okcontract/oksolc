@@ -12,6 +12,7 @@ const codec = @import("native_test_codec.zig");
 const Arguments = codec.Arguments;
 const writeWords = codec.writeWords;
 const writeDynamic = codec.writeDynamic;
+const writeCheatcodeError = codec.writeCheatcodeError;
 const writePadded = codec.writePadded;
 const Mocks = @import("native_test_mocks.zig").Mocks;
 const Files = @import("native_test_files.zig").Files;
@@ -361,7 +362,7 @@ pub const Host = struct {
             },
             0x943d7209 => { // executeTransaction(bytes)
                 if (request.static) return error.StaticCheatcodeMutation;
-                return @import("native_test_transactions.zig").execute(tx, &self.fixture, try args.dynamic(0), allocator, output);
+                return @import("native_test_transactions.zig").execute(tx, &self.fixture, &self.writes, request.depth, try args.dynamic(0), allocator, output);
             },
             0xd1a5b36f, 0x2bcd50e0 => { // pauseGasMetering() and resumeGasMetering()
                 if (request.static) return error.StaticCheatcodeMutation;
@@ -431,8 +432,14 @@ pub const Host = struct {
                     0xe5d6bf02 => env.timestamp = value, // warp
                     0x1f7b4f30 => env.block_number = value, // roll
                     0x4049ddd2 => env.chain_id = value,
-                    0x39b37ab0 => env.base_fee = value,
-                    0x48f50c0f => env.gas_price = value,
+                    0x39b37ab0 => {
+                        env.base_fee = value;
+                        env.base_fee_overridden = true;
+                    },
+                    0x48f50c0f => {
+                        env.gas_price = value;
+                        env.gas_price_overridden = true;
+                    },
                     0xff483c54 => env.coinbase = try args.address(0),
                     0x6d315d7e => env.blob_base_fee = value,
                     else => env.prev_randao = value,
@@ -957,12 +964,6 @@ fn toString(selector: u32, args: Arguments, allocator: std.mem.Allocator, output
     };
     defer allocator.free(text);
     return writeDynamic(allocator, output, text);
-}
-
-fn writeCheatcodeError(allocator: std.mem.Allocator, output: *std.ArrayList(u8), message: []const u8) !void {
-    output.clearRetainingCapacity();
-    try output.appendSlice(allocator, &.{ 0xee, 0xaa, 0x9e, 0x6f });
-    try writeDynamic(allocator, output, message);
 }
 
 pub fn errorString(data: []const u8) ?[]const u8 {

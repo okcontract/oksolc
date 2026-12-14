@@ -58,6 +58,12 @@ pub fn writeDynamic(allocator: std.mem.Allocator, output: *std.ArrayList(u8), va
     @memcpy(try reserveDynamic(allocator, output, value.len, std.math.maxInt(usize)), value);
 }
 
+pub fn writeCheatcodeError(allocator: std.mem.Allocator, output: *std.ArrayList(u8), message: []const u8) !void {
+    output.clearRetainingCapacity();
+    try output.appendSlice(allocator, &.{ 0xee, 0xaa, 0x9e, 0x6f });
+    try writeDynamic(allocator, output, message);
+}
+
 pub fn writeSplit(allocator: std.mem.Allocator, output: *std.ArrayList(u8), input: []const u8, delimiter: []const u8, limit: usize) !void {
     const utf8 = std.unicode.Utf8View.init(input) catch return error.InvalidCheatcodeArguments;
     if (!std.unicode.utf8ValidateSlice(delimiter)) return error.InvalidCheatcodeArguments;
