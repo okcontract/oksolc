@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const toml = @import("toml");
-const MetadataHash = @import("input.zig").MetadataHash;
+const Input = @import("input.zig");
+const MetadataHash = Input.MetadataHash;
+const ImportRemapper = @import("solidity").libsolidity.@"interface/import_remapper";
 const SolcVersion = @import("solidity").SolcVersion;
 
 pub const config_filename = "foundry.toml";
@@ -13,6 +15,7 @@ pub const Settings = struct {
     pub const Endpoints = std.StringHashMapUnmanaged([]const u8);
     rpc_endpoints: Endpoints = .empty,
     test_dir: ?[]const u8 = null,
+    remappings: []const []const u8 = &.{},
     ignored_warnings_from: []const []const u8 = &.{},
     metadata_hash: ?MetadataHash = null,
     cbor_metadata: ?bool = null,
@@ -63,6 +66,7 @@ pub const Settings = struct {
         return .{
             .rpc_endpoints = endpoints,
             .test_dir = if (try entry.string("test")) |dir| try allocator.dupe(u8, dir) else null,
+            .remappings = try entry.remappings(allocator),
             .ignored_warnings_from = try entry.paths(allocator, "ignored_warnings_from", project_root),
             .metadata_hash = if (try entry.string("bytecode_hash")) |hash| try parseMetadataHash(hash) else null,
             .cbor_metadata = try entry.boolean("cbor_metadata"),
@@ -82,6 +86,30 @@ pub const Settings = struct {
             .allow_internal_expect_revert = try entry.boolean("allow_internal_expect_revert"),
             .isolate = try entry.boolean("isolate"),
         };
+    }
+
+    /// Forge gives remappings.txt priority over the active profile. Include
+    /// the optional context in the key so scoped imports remain independent.
+    pub fn effectiveRemappings(self: Settings, arena: std.mem.Allocator, file: ?[]const u8) !?[]const u8 {
+        if (self.remappings.len == 0) return file;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(arena);
+        var merged: std.ArrayList(u8) = .empty;
+        errdefer merged.deinit(arena);
+        if (file) |text| {
+            try merged.appendSlice(arena, text);
+            var lines = Input.RemappingLines.init(text);
+            while (lines.next()) |line| {
+                try seen.put(arena, std.mem.sliceTo(line, '='), {});
+            }
+        }
+        for (self.remappings) |line| {
+            const key = std.mem.sliceTo(line, '=');
+            if ((try seen.getOrPut(arena, key)).found_existing) continue;
+            if (merged.items.len != 0 and merged.items[merged.items.len - 1] != '\n') try merged.append(arena, '\n');
+            try merged.appendSlice(arena, line);
+        }
+        return merged.items;
     }
 };
 
@@ -171,6 +199,26 @@ const Entries = struct {
         return if (value == .string) value.string else error.InvalidFoundryTestConfig;
     }
 
+    fn remappings(self: Entries, arena: std.mem.Allocator) ![]const []const u8 {
+        const value = self.get("remappings") orelse return &.{};
+        if (value != .array) return error.InvalidFoundryTestConfig;
+        const result = try arena.alloc([]const u8, value.array.items.len);
+        for (value.array.items, result) |item, *line| {
+            if (item != .string) return error.InvalidFoundryTestConfig;
+            const text = std.mem.trim(u8, item.string, " \t");
+            const mapping = ImportRemapper.parseRemapping(text) orelse return error.InvalidFoundryTestConfig;
+            if (mapping.target.len == 0 or std.mem.findAny(u8, text, "\r\n\x00") != null)
+                return error.InvalidFoundryTestConfig;
+            // Foundry adds a separator to directory targets, including ones
+            // that have not been installed yet.
+            line.* = if (std.mem.endsWith(u8, mapping.target, "/") or std.mem.endsWith(u8, mapping.target, ".sol"))
+                try arena.dupe(u8, text)
+            else
+                try std.mem.concat(arena, u8, &.{ text, "/" });
+        }
+        return result;
+    }
+
     fn paths(self: Entries, arena: std.mem.Allocator, name: []const u8, root: []const u8) ![]const []const u8 {
         const value = self.get(name) orelse return &.{};
         if (value != .array) return error.InvalidFoundryTestConfig;
@@ -209,6 +257,32 @@ test "native tests use compiler settings and discovery path from the default Fou
     try std.testing.expectEqualStrings("cancun", settings.evm_version.?);
     try std.testing.expectEqual(@as(u32, 254), settings.optimizer_runs.?);
     try std.testing.expectEqual(SolcVersion.parse("0.8.36").?, settings.solc_version.?);
+}
+
+test "Foundry remappings preserve contexts and give remappings.txt priority" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config =
+        \\[profile.default]
+        \\remappings = ["pkg/=vendor/default", "test/:pkg/=vendor/local/", "A.sol=src/A.sol"]
+        \\[profile.ci]
+        \\remappings = ["pkg/=vendor/ci/", "pkg/=ignored/"]
+        \\[profile.empty]
+        \\remappings = []
+    ;
+    const inherited = try Settings.parse(a, config, "other", ".");
+    try std.testing.expectEqualStrings("pkg/=vendor/default/\ntest/:pkg/=vendor/local/\nA.sol=src/A.sol", (try inherited.effectiveRemappings(a, null)).?);
+    const file = " x/=x/ \r\npkg/=lib/";
+    try std.testing.expectEqualStrings(file ++ "\ntest/:pkg/=vendor/local/\nA.sol=src/A.sol", (try inherited.effectiveRemappings(a, file)).?);
+    const ci = try Settings.parse(a, config, "ci", ".");
+    try std.testing.expectEqualStrings("pkg/=vendor/ci/", (try ci.effectiveRemappings(a, null)).?);
+    const empty = try Settings.parse(a, config, "empty", ".");
+    try std.testing.expect(try empty.effectiveRemappings(a, null) == null);
+    for ([_][]const u8{ "1", "[1]", "['bad']", "['=src/']", "['pkg/=']", "[\"x/=y/\\na/=b/\"]" }) |invalid| {
+        const contents = try a.print("remappings = {s}", .{invalid});
+        try std.testing.expectError(error.InvalidFoundryTestConfig, Settings.parse(a, contents, "default", "."));
+    }
 }
 
 test "invariant settings merge by key and validate counts and flags" {

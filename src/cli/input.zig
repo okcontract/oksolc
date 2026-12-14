@@ -10,7 +10,7 @@ pub const MetadataHash = @import("solidity").libsolidity.@"interface/compiler_st
 
 pub const Options = struct {
     ast: bool = false,
-    /// Borrowed remappings.txt contents. Solidity validates each nonempty line.
+    /// Borrowed newline-separated remappings. Solidity validates each nonempty line.
     remappings: ?[]const u8 = null,
     /// The compiler selects test artifacts from the analyzed source graph.
     native_tests: bool = false,

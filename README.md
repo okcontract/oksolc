@@ -277,11 +277,15 @@ oksolc test --match-contract Vault --match-test testDeposit --json
 oksolc test --rerun-failed
 ```
 
-The runner reads the active Foundry profile, discovers Solidity suites under
-the configured test directory (default `test/`), and runs unit tests, fuzz
-tests and invariant campaigns. To select another project or a specific source,
-use `--base-path PATH` or pass a source file. See `oksolc test --help` for
-campaign limits, seeds, filters, and worker settings.
+The runner reads the active Foundry profile and uses import remappings from
+both `remappings.txt` and `foundry.toml`. If both define the same context and
+prefix, `remappings.txt` takes precedence.
+
+The runner discovers Solidity suites under the configured test directory
+(default `test/`) and runs unit tests, fuzz tests and invariant campaigns.
+Use `--base-path PATH` to select another project or pass a specific source
+file. See `oksolc test --help` for campaign limits, seeds, filters, and worker
+settings.
 
 For RPC-backed tests, define an endpoint alias in `foundry.toml`.
 

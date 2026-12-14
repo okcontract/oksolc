@@ -781,7 +781,7 @@ fn nativeTestCommand(
     const metadata_hash = if (args.@"bytecode-hash") |hash| try test_config.parseMetadataHash(hash) else foundry.metadata_hash;
     const cbor_metadata = if (args.@"no-cbor-metadata" != 0) false else foundry.cbor_metadata;
     const input_settings: CompileInput.Options = .{
-        .remappings = remappings,
+        .remappings = try foundry.effectiveRemappings(scratch, remappings),
         .native_tests = true,
         .evm_version = runtime.codegen.name(),
         .optimizer_runs = args.@"optimizer-runs" orelse foundry.optimizer_runs orelse 200,

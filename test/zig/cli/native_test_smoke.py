@@ -375,6 +375,30 @@ contract GasTest {
     assert rows['testGasBudget()']['phase'] == 'deploy', rows
 
 
+def check_remappings(compiler, project, env):
+    write_project(project, '''
+import "pkg/Value.sol";
+contract Remapped {
+    function testValue() external pure { assert(Value.number() == 1); }
+}
+''')
+    for name, number in [('first', 1), ('second', 2)]:
+        directory = project / 'vendor' / name
+        directory.mkdir(parents=True)
+        (directory / 'Value.sol').write_text(
+            f'library Value {{ function number() internal pure returns (uint) {{ return {number}; }} }}')
+    (project / 'foundry.toml').write_text('''[profile.default]
+remappings = ["pkg/=vendor/first"]
+[profile.ci]
+remappings = ["pkg/=vendor/second/"]
+''')
+    ci = {**env, 'FOUNDRY_PROFILE': 'ci'}
+    expect_outcomes(run(compiler, project, env, cwd=project / 'test'), {'testValue()': 'passed'})
+    expect_outcomes(run(compiler, project, ci), {'testValue()': 'failed'})
+    (project / 'remappings.txt').write_text('pkg/=vendor/first/')
+    expect_outcomes(run(compiler, project, ci), {'testValue()': 'passed'})
+
+
 def check_inline_profile(compiler, project, env):
     write_project(project, INLINE_PROFILE)
     (project / 'foundry.toml').write_text('[profile.ci]\noptimizer_runs = 201\n')
@@ -776,6 +800,7 @@ def main():
         check_deployment_warnings(compiler, root / 'deployment-warnings', env)
         check_warning_output(compiler, root / 'warning-output', env)
         check_gas_limit(compiler, root / 'gas', env)
+        check_remappings(compiler, root / 'remappings', env)
         check_inline_profile(compiler, root / 'profiles', env)
         check_optimizer_report(compiler, root / 'optimizer', env)
         check_reporting_and_overlap(compiler, root / 'reporting', env)
