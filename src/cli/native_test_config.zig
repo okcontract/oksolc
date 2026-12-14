@@ -24,6 +24,7 @@ pub const Settings = struct {
     optimizer_runs: ?u32 = null,
     code_size_limit: usize = default_code_size_limit,
     allow_internal_expect_revert: ?bool = null,
+    legacy_assertions: bool = false,
     isolate: ?bool = null,
 
     fuzz_runs: ?u32 = null,
@@ -84,6 +85,7 @@ pub const Settings = struct {
             .invariant_depth = try invariant.unsigned(u32, "depth"),
             .invariant_fail_on_revert = try invariant.boolean("fail_on_revert"),
             .allow_internal_expect_revert = try entry.boolean("allow_internal_expect_revert"),
+            .legacy_assertions = try entry.boolean("legacy_assertions") orelse false,
             .isolate = try entry.boolean("isolate"),
         };
     }
@@ -137,14 +139,16 @@ pub fn parseMetadataHash(value: []const u8) !MetadataHash {
     return std.meta.stringToEnum(MetadataHash, value) orelse error.InvalidTestMetadataHash;
 }
 
+pub fn environmentBool(value: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "false") or std.mem.eql(u8, value, "0")) return false;
+    return null;
+}
+
 pub fn isolationMode(enable: bool, disable: bool, environment: ?[]const u8, configured: ?bool) !bool {
     if (enable and disable) return error.ConflictingIsolationOptions;
     if (enable or disable) return enable;
-    if (environment) |value| {
-        if (std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1")) return true;
-        if (std.ascii.eqlIgnoreCase(value, "false") or std.mem.eql(u8, value, "0")) return false;
-        return error.InvalidIsolationSetting;
-    }
+    if (environment) |value| return environmentBool(value) orelse error.InvalidIsolationSetting;
     return configured orelse true;
 }
 

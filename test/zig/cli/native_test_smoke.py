@@ -209,6 +209,104 @@ def expect_outcomes(result, expected):
     return rows
 
 
+def check_assertion_flags(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function store(address, bytes32, bytes32) external;
+    function load(address, bytes32) external view returns (bytes32);
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256) external returns (bool);
+    function expectRevert() external;
+}
+abstract contract Assertions {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    bool private _failed;
+    function fail() internal {
+        vm.store(address(vm), bytes32("failed"), bytes32(uint256(1)));
+        _failed = true;
+    }
+    function failed() external view returns (bool) {
+        return _failed || vm.load(address(vm), bytes32("failed")) != 0;
+    }
+    function restoreAfterFailure() internal {
+        uint256 id = vm.snapshotState();
+        fail();
+        require(vm.revertToState(id));
+    }
+}
+contract FlagTest is Assertions {
+    function testMarksFailure() external { fail(); }
+    function testFuzzFlag(uint256) external { fail(); }
+    function testNonzeroFlag() external { vm.store(address(vm), bytes32("failed"), bytes32(uint256(2))); }
+    function testClearedFlag() external { fail(); vm.store(address(vm), bytes32("failed"), 0); }
+    function testSnapshot() external { restoreAfterFailure(); }
+    function testSnapshotFailureBeforeExpectedRevert() external {
+        restoreAfterFailure();
+        vm.expectRevert();
+        revert();
+    }
+    function testExpectedInternalRevert() external { vm.expectRevert(); revert(); }
+    function revertFlag() external { fail(); revert(); }
+    function testRevertedChild() external { try this.revertFlag() {} catch {} }
+    function testUnmarked() external view { require(!this.failed()); }
+}
+contract SetupTest is Assertions {
+    function setUp() external { fail(); }
+    function testSetup() external pure {}
+}
+contract Handler is Assertions { function mark() external { fail(); } }
+contract InvariantTest is Assertions {
+    Handler target;
+    function setUp() external { target = new Handler(); }
+    function invariant_check() external { fail(); }
+    function invariant_handler() external pure {}
+}
+contract RevertingHandler is Assertions {
+    bool immutable mark;
+    constructor(bool flag) { mark = flag; }
+    function act() external {
+        if (mark) restoreAfterFailure();
+        revert();
+    }
+}
+contract SnapshotInvariant {
+    function setUp() external { new RevertingHandler(true); }
+    function invariant_snapshot() external pure {}
+}
+contract IgnoredRevertInvariant {
+    function setUp() external { new RevertingHandler(false); }
+    function invariant_ignored() external pure {}
+}
+''')
+    env = env.copy()
+    env.pop('FOUNDRY_LEGACY_ASSERTIONS', None)
+    args = ('--fuzz-runs', '2', '--invariant-runs', '1', '--invariant-depth', '1', '--allow-internal-expect-revert')
+    expected = {
+        'testMarksFailure()': 'failed', 'testFuzzFlag(uint256)': 'failed',
+        'testNonzeroFlag()': 'failed', 'testClearedFlag()': 'passed',
+        'testSnapshot()': 'failed', 'testRevertedChild()': 'passed', 'testUnmarked()': 'passed',
+        'testSnapshotFailureBeforeExpectedRevert()': 'failed', 'testExpectedInternalRevert()': 'passed',
+        'testSetup()': 'failed', 'invariant_check()': 'failed', 'invariant_handler()': 'failed',
+        'invariant_snapshot()': 'failed', 'invariant_ignored()': 'passed',
+    }
+    for mode in ('--isolate', '--no-isolate'):
+        rows = expect_outcomes(run(compiler, project, env, *args, mode), expected)
+        for row in rows.values():
+            if row['status'] == 'failed':
+                assert row['detail'] == 'TestAssertionFailed', row
+        assert rows['testSetup()']['phase'] == 'setup', rows
+        assert rows['testFuzzFlag(uint256)']['fuzz']['counterexample'].startswith('0x'), rows
+        assert len(rows['invariant_handler()']['invariant']['counterexample']) == 1, rows
+        assert len(rows['invariant_snapshot()']['invariant']['counterexample']) == 1, rows
+        assert rows['invariant_snapshot()']['invariant']['reverts'] == 1, rows
+        assert rows['invariant_ignored()']['invariant']['reverts'] == 1, rows
+    (project / 'foundry.toml').write_text('[profile.default]\nlegacy_assertions = true\n')
+    expected['testClearedFlag()'] = 'failed'
+    expect_outcomes(run(compiler, project, env, *args), expected)
+    env['FOUNDRY_LEGACY_ASSERTIONS'] = 'false'
+    expect_outcomes(run(compiler, project, env, '--match-test', 'testClearedFlag'), {'testClearedFlag()': 'passed'})
+
+
 def check_events(compiler, project, env):
     write_project(project, EVENTS)
     rows = expect_outcomes(run(compiler, project, env), {
@@ -969,6 +1067,7 @@ def main():
         config_home = Path(env['XDG_CONFIG_HOME']) / 'oksolc'
         config_home.mkdir(parents=True, exist_ok=True)
         (config_home / 'config.toml').write_text('cache = true\n')
+        check_assertion_flags(compiler, root / 'assertions', env)
         check_events(compiler, root / 'events', env)
         check_deployment_limit(compiler, root / 'deployment', env)
         check_deployment_warnings(compiler, root / 'deployment-warnings', env)

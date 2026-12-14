@@ -727,6 +727,10 @@ fn nativeTestCommand(
         .code_size_limit = if (args.@"code-size-limit") |limit| @as(usize, limit) else foundry.code_size_limit,
         .foundry_profile = foundry_profile,
         .isolate = isolate,
+        .legacy_assertions = if (init.environ_map.get("FOUNDRY_LEGACY_ASSERTIONS")) |value|
+            test_config.environmentBool(value) orelse return error.InvalidLegacyAssertionsSetting
+        else
+            foundry.legacy_assertions,
         .allow_internal_expect_revert = args.@"allow-internal-expect-revert" != 0 or (foundry.allow_internal_expect_revert orelse false),
         .variables = fork_env.entries,
         .rpc_access = try public_rpc.Access.init(args.@"allow-fork-rpc", fork_env.entries, if (fork_env.enabled) &rpc_directory else null),

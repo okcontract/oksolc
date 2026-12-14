@@ -302,6 +302,11 @@ The runner reads the active Foundry profile and uses import remappings from
 both `remappings.txt` and `foundry.toml`. If both define the same context and
 prefix, `remappings.txt` takes precedence.
 
+The runner checks the global assertion flag set by `forge-std`'s `fail()`
+even when the test returns normally. For older suites that only expose a
+`failed()` getter, set `legacy_assertions = true` in the active profile or
+use `FOUNDRY_LEGACY_ASSERTIONS=true`.
+
 The runner discovers Solidity suites under the configured test directory
 (default `test/`) and runs unit tests, fuzz tests and invariant campaigns.
 Use `--base-path PATH` to select another project or pass a specific source

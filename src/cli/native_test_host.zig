@@ -18,6 +18,7 @@ const Files = @import("native_test_files.zig").Files;
 const Forks = @import("native_test_forks.zig").Forks;
 
 const cheatcodes: u160 = 0x7109709ecfa91a80626ff3989d68f67f5b1dd12d;
+const failure_slot = @as(u256, std.mem.readInt(u48, "failed", .big)) << (26 * 8); // bytes32("failed")
 const console: u160 = 0x636f6e736f6c652e6c6f67;
 const addresses: []const u160 = &.{ cheatcodes, console };
 const create2_deployer: u160 = 0x4e59b44847b379578588920ca78fbf26c0b4956c;
@@ -42,6 +43,8 @@ pub const Host = struct {
     variables: []const []const u8 = &.{},
     log_io: ?std.Io = null,
     allow_internal_expect_revert: bool = false,
+    legacy_assertions: bool = false,
+    assertion_failed: bool = false,
     services: ?*@import("native_test_services.zig").Services = null,
     resource_lease: ?*const @import("native_test_services.zig").WorkerLease = null,
     last_selector: ?u32 = null,
@@ -164,6 +167,7 @@ pub const Host = struct {
 
     pub fn reset(self: *Host) void {
         self.last_selector = null;
+        self.assertion_failed = false;
         if (self.skip_reason) |reason| self.allocator.free(reason);
         self.skip_reason = null;
         self.clearRevert();
@@ -199,6 +203,44 @@ pub const Host = struct {
         for (addresses) |address| try world.setCode(address, &.{0x00});
         try world.setCode(create2_deployer, &create2_deployer_code);
         try world.setNonce(create2_deployer, 1);
+    }
+
+    // forge-std's fail() can return normally. Read the final storage value
+    // while the trial is live, including just before a snapshot replaces it.
+    pub fn captureFailure(self: *Host, world: *evm.World) void {
+        self.assertion_failed = self.assertion_failed or world.getStorage(cheatcodes, failure_slot) != 0;
+    }
+
+    // A legacy failed() getter may read the flag with vm.load. Keep this
+    // probe separate from the test's expectations, mocks and return buffer.
+    fn assertionLoad(_: ?*anyopaque, tx: *evm.Transaction, request: evm.TestHost.Request, allocator: std.mem.Allocator, output: *std.ArrayList(u8)) !void {
+        if (request.data.len != 68 or std.mem.readInt(u32, request.data[0..4], .big) != 0x667f9d70)
+            return error.TestHostReverted;
+        const args: Arguments = .{ .data = request.data[4..] };
+        const address = args.address(0) catch return error.TestHostReverted;
+        try writeWords(allocator, output, &.{tx.world.getStorage(address, try args.number(1))});
+    }
+
+    pub fn checkLegacyAssertions(self: *Host, tx: *evm.Transaction, config: evm.Config, caller: u160, gas_limit: u64) !void {
+        if (self.assertion_failed or !self.legacy_assertions) return;
+        var probe = evm.Executor.initWithTestHost(self.allocator, config, .{
+            .addresses = &.{cheatcodes},
+            .environment = &self.fixture.environment,
+            .call = assertionLoad,
+        });
+        defer probe.deinit();
+        const mark = try tx.checkpoint();
+        const result = probe.run(tx, .{
+            .caller = caller,
+            .to = self.forks.suite,
+            .data = &.{ 0xba, 0x41, 0x4f, 0xa6 }, // failed()
+            .gas_limit = gas_limit,
+            .static = true,
+        });
+        try tx.revertCheckpoint(mark);
+        const checked = try result;
+        self.assertion_failed = checked.status == .success and checked.output.len >= 32 and
+            std.mem.readInt(u256, checked.output[0..32], .big) == 1;
     }
 
     fn dispatch(
@@ -294,6 +336,7 @@ pub const Host = struct {
                 if (deleting and inherited) try self.snapshot_deletions.ensureUnusedCapacity(self.allocator, 1);
                 try writeWords(allocator, output, &.{1});
                 const changes_fork = self.forks.active(tx.world) != self.forks.active(&snapshot.state.world);
+                self.captureFailure(tx.world);
                 try self.fixture.journalSnapshotBlock(tx, changes_fork, snapshot.block_hash_head);
                 try self.forks.restoreSnapshot(tx);
                 try @import("native_test_snapshot.zig").restore(tx, &snapshot.state);

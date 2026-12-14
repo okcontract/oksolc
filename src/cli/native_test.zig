@@ -63,6 +63,7 @@ pub const Options = struct {
     code_size_limit: ?usize = null,
     foundry_profile: []const u8 = "default",
     allow_internal_expect_revert: bool = false,
+    legacy_assertions: bool = false,
     isolate: bool = true,
     variables: []const []const u8 = &.{},
     show_logs: bool = false,
@@ -1030,6 +1031,7 @@ fn runSuite(
     const isolate = test_config.inlineBool(artifact.userdoc.notice, options.foundry_profile, "isolate") orelse options.isolate;
     executor.test_host.?.isolate = isolate;
     host.allow_internal_expect_revert = allow_internal_revert;
+    host.legacy_assertions = options.legacy_assertions and selectors.contains("failed()");
     host.random = .init(abi.streamSeed(options.fuzz.seed, source, name, "setUp()"));
     // Avoid deployment when this suite contains only filtered or unsupported tests.
     var baseline: TestWorld = .{ .state = evm.World.init(init.gpa) };
@@ -1273,7 +1275,7 @@ fn runInvariant(
                 try sequence.append(host.allocator, call);
                 depth += 1;
                 if (execution.status != .success) stats.reverts += 1;
-                if (execution.status == .success or options.invariant.fail_on_revert) {
+                if (host.assertion_failed or execution.status == .success or options.invariant.fail_on_revert) {
                     const checked = try observation(results, host, execution, .call);
                     if (checked.status != .passed) return invariantFailure(results, checked, stats, sequence.items);
                 }
@@ -1403,6 +1405,7 @@ fn deploy(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     host.expected_events.transaction_logs = &tx.logs;
     defer host.expected_events.transaction_logs = null;
     const result = try executor.deployTestSuite(tx, .{ .caller = sender, .init_code = code, .gas_limit = runtime.gas_limit });
+    if (result.execution.status == .success) host.captureFailure(tx.world);
     if (result.execution.status == .success and host.expected_revert == null)
         try host.expected_events.completeRoot(host.allocator);
     if (result.execution.status == .success) try commitTestWorld(host, tx) else try tx.commit();
@@ -1436,6 +1439,10 @@ fn invoke(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     defer host.expected_events.transaction_logs = null;
     try evm.authorization.warmDestination(tx, to);
     var result = try executor.run(tx, .{ .caller = caller, .to = to, .data = data, .gas_limit = runtime.gas_limit });
+    if (result.status == .success) {
+        host.captureFailure(tx.world);
+        if (to == host.forks.suite) try host.checkLegacyAssertions(tx, executor.config, sender, runtime.gas_limit);
+    }
     try tx.world.requireAvailable();
     if (result.status == .success and host.expected_revert == null)
         try host.expected_events.completeRoot(host.allocator);
@@ -1501,6 +1508,13 @@ fn hostFailure(allocator: std.mem.Allocator, host: *Host, err: anyerror, phase: 
 }
 
 fn observation(allocator: std.mem.Allocator, host: *Host, result: evm.Result, phase: Phase) !Outcome {
+    // Restoring a snapshot can latch a failure before a later expected revert.
+    if (host.assertion_failed) return .{
+        .status = .failed,
+        .phase = phase,
+        .gas_used = result.gas_used,
+        .detail = .{ .message = @errorName(error.TestAssertionFailed) },
+    };
     if (result.status == .success) {
         if (host.expected_revert != null) return hostFailure(allocator, host, error.ExpectedRevertNotObserved, phase);
         if (!host.expected_calls.satisfied()) return hostFailure(allocator, host, error.ExpectedCallNotObserved, phase);
