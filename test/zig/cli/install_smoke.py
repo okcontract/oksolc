@@ -129,6 +129,16 @@ def run(cli):
             assert install(empty, check=False).returncode != 0
             assert (empty / '.git/config').read_bytes() == config_before
             assert not (empty / path / 'src/Math.sol').exists()
+        # Both the invalid-line and missing-target diagnostics display inert text.
+        for raw, expected in [
+            (b'bad\x1b\x07\rname', rb'Invalid Solidity remapping: bad\x1b\x07\x0dname'),
+            (b'missing/=lib/a\x1b\x7f\x9b/', rb"remapping target 'lib/a\x1b\x7f\x9b/'"),
+        ]:
+            (empty / 'remappings.txt').write_bytes(raw + b'\n')
+            result = install(empty, check=False)
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            assert not any(c in result.stderr for c in b'\x1b\x07\r\x7f\x9b'), result.stderr
+            assert (empty / '.git/config').read_bytes() == config_before
         (empty / 'remappings.txt').write_text('pkg/=lib/\n')
         install(empty)
         assert (empty / decoy / 'Unused.sol').exists(), 'broad remapping omitted a possible module'

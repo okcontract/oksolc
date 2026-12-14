@@ -3013,17 +3013,14 @@ const CliProgress = struct {
         }
 
         var name_buffer: [std.Progress.Node.max_name_len]u8 = undefined;
-        const name = if (update.item_name.len == 0)
-            label
-        else
-            std.mem.print(
-                &name_buffer,
-                "{s}: {s}",
-                .{ label, update.item_name },
-            ) catch label;
-        self.active.setName(name);
+        self.active.setName(displayName(&name_buffer, label, update.item_name));
         self.active.setEstimatedTotalItems(update.estimated_total_items);
         self.active.setCompletedItems(update.completed_items);
+    }
+
+    fn displayName(buffer: []u8, label: []const u8, item: []const u8) []const u8 {
+        if (item.len == 0 or item.len > buffer.len) return label;
+        return std.mem.print(buffer, "{s}: {f}", .{ label, terminal.text(item) }) catch label;
     }
 
     fn stageLabel(stage: solidity.standard_json.ProgressStage) []const u8 {
@@ -3036,6 +3033,16 @@ const CliProgress = struct {
         };
     }
 };
+
+test "progress names escape terminal controls and fall back to the stage on overflow" {
+    var buffer: [std.Progress.Node.max_name_len]u8 = undefined;
+    const stage = CliProgress.stageLabel(.parsing_sources);
+    try std.testing.expectEqualStrings("Parsing sources: src/λ.sol", CliProgress.displayName(&buffer, stage, "src/λ.sol"));
+    try std.testing.expectEqualStrings("Parsing sources: a\\x1b\\x07\\x0d\\x0a\\x00.sol", CliProgress.displayName(&buffer, stage, "a\x1b\x07\r\n\x00.sol"));
+    try std.testing.expectEqualStrings(stage, CliProgress.displayName(&buffer, stage, ""));
+    const controls: [40]u8 = @splat(0x1b);
+    try std.testing.expectEqualStrings(stage, CliProgress.displayName(&buffer, stage, &controls));
+}
 
 const SourcePathConfiguration = struct {
     base_path: ?[]const u8,

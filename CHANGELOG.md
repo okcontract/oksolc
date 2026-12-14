@@ -19,6 +19,8 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Escape control characters in compiler progress labels and remapping
+  diagnostics from `oksolc install`.
 - Bound canonical JSON object sorting to O(n log n) key comparisons while
   preserving bytewise key order in compact and pretty output.
 - Reject symlinked parent directories for compiler and watch output,

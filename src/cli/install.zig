@@ -4,6 +4,7 @@
 //! Git owns repository configuration, fetching and pinned recursive checkouts.
 //! This module only selects declared submodules from Solidity remapping targets.
 const std = @import("std");
+const terminal = @import("terminal.zig");
 const Input = @import("input.zig");
 const ImportRemapper = @import("solidity").libsolidity.@"interface/import_remapper";
 const ProjectSources = @import("project_sources.zig");
@@ -45,7 +46,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8, j
             count += 1;
             if (count > 4096) return error.TooManyRemappings;
             const remapping = ImportRemapper.parseRemapping(line) orelse {
-                try report(io, "Invalid Solidity remapping: {s}\n", .{line});
+                try report(io, "Invalid Solidity remapping: {f}\n", .{terminal.text(line)});
                 return error.InvalidRemapping;
             };
             if (std.mem.findScalar(u8, remapping.target, 0) != null) return error.InvalidRemapping;
@@ -59,7 +60,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8, j
                 }
             }
             if (!matched and !try localTargetExists(io, target, directory_target)) {
-                try report(io, "No Git submodule or local source provides remapping target '{s}'. Correct remappings.txt or declare the library with git submodule add.\n", .{remapping.target});
+                try report(io, "No Git submodule or local source provides remapping target '{f}'. Correct remappings.txt or declare the library with git submodule add.\n", .{terminal.text(remapping.target)});
                 return error.UnmanagedRemapping;
             }
         }

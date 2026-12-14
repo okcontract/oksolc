@@ -75,17 +75,50 @@ pub fn text(value: []const u8) Text {
 const Text = struct {
     bytes: []const u8,
 
+    // Consume printable UTF-8 as whole code points. A continuation byte can
+    // share its value with a C1 control. Escape unsafe input byte by byte.
+    fn printableSequenceLen(bytes: []const u8) usize {
+        if (std.ascii.isAscii(bytes[0])) return if (std.ascii.isControl(bytes[0])) 0 else 1;
+        const width = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
+        if (width > bytes.len) return 0;
+        const codepoint = switch (width) {
+            2 => std.unicode.utf8Decode2(bytes[0..2].*) catch return 0,
+            3 => std.unicode.utf8Decode3(bytes[0..3].*) catch return 0,
+            4 => std.unicode.utf8Decode4(bytes[0..4].*) catch return 0,
+            else => unreachable,
+        };
+        return switch (codepoint) {
+            // C1 controls, line separators and bidirectional formatting.
+            0x80...0x9f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => 0,
+            else => width,
+        };
+    }
+
     pub fn format(self: Text, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var start: usize = 0;
-        for (self.bytes, 0..) |c, i| {
-            if (!std.ascii.isControl(c)) continue;
+        var i: usize = 0;
+        while (i < self.bytes.len) {
+            const width = printableSequenceLen(self.bytes[i..]);
+            if (width != 0) {
+                i += width;
+                continue;
+            }
             try writer.writeAll(self.bytes[start..i]);
-            try writer.print("\\x{x:0>2}", .{c});
-            start = i + 1;
+            try writer.print("\\x{x:0>2}", .{self.bytes[i]});
+            i += 1;
+            start = i;
         }
         try writer.writeAll(self.bytes[start..]);
     }
 };
+
+test "terminal text keeps printable Unicode and escapes controls and malformed UTF-8" {
+    try std.testing.expectFmt("lib/数学/Δ.sol", "{f}", .{text("lib/数学/Δ.sol")});
+    try std.testing.expectFmt("\\x00\\x09\\x0a\\x0d\\x1b\\x7f", "{f}", .{text("\x00\t\n\r\x1b\x7f")});
+    try std.testing.expectFmt("\\x9b\\xc2\\x9b", "{f}", .{text("\x9b\u{009b}")});
+    try std.testing.expectFmt("\\xe2\\x80\\xa8\\xe2\\x80\\xae", "{f}", .{text("\u{2028}\u{202e}")});
+    try std.testing.expectFmt("\\xffA\\xe2\\x1b\\xc2", "{f}", .{text("\xffA\xe2\x1b\xc2")});
+}
 
 /// Render Zig error names as words while preserving initialisms like EVM.
 pub fn words(name: []const u8) Words {
