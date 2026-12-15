@@ -134,7 +134,7 @@ same revision. Standard JSON and C ABI callers need no migration.
 ## Requirements
 
 - Zig `0.17.1`
-- [okevm](https://github.com/okcontract/okevm) 0.1.0 for the native Solidity test runner
+- [okevm](https://github.com/okcontract/okevm) 0.1.0 for native tests (fetched by Zig)
 - TypeScript `7.0.2` (`tsc`) and Bun `1.4.5` only for the optional web browser
 - libc and a working C toolchain
 - Clang with ASan/UBSan runtimes for `fuzz-json-adapter` and `fuzz` (limited to
@@ -149,26 +149,31 @@ The first Zig build downloads the dependencies declared in `build.zig.zon`.
 
 ## Build and install
 
-Release builds default to the compiler alone, regardless of the contents
-of `../okevm`. Build the CLI, shared library, and C header with
+Install the compiler and native Solidity test runner with Homebrew.
 
 ```sh
-zig build install -Dokevm=false -Doptimize=fast
+brew install okcontract/tap/oksolc
+brew test okcontract/tap/oksolc
 ```
 
-To include `oksolc test` in a release, start in a fresh oksolc checkout
-with no existing `../okevm` directory. Use Git with SHA-256 support to
-fetch the exact engine revision tested by CI. The checkout script refuses
-to overwrite an existing directory.
+If Homebrew asks for trust, run `brew trust --formula okcontract/tap/oksolc`
+and repeat the install command.
+
+To build the CLI, shared library and C header from source, run
 
 ```sh
-sh build_support/checkout-okevm.sh &&
-  zig build install -Dokevm=true -Doptimize=fast
+zig build install -Doptimize=fast
 ```
+
+The default CLI includes `oksolc test`. Zig fetches the engine archive
+pinned by revision and package hash in `build.zig.zon`. No Git submodule,
+sibling checkout or Forge installation is required. Use `-Dokevm=false` for
+a compiler-only build. Engine notices are installed under
+`share/licenses/oksolc/okevm`.
 
 The executable is at `zig-out/bin/oksolc`. The library and header are in
 `zig-out/lib` and `zig-out/include`. Add `zig-out/bin` to your `PATH` or append
-`--prefix "$HOME/.local"` to either build command.
+`--prefix "$HOME/.local"` to the build command.
 
 For development, omit `-Doptimize` for `debug` mode, or use
 `-Doptimize=safe` for an optimized build with runtime safety checks. To
@@ -198,9 +203,9 @@ Use `-Dstrip=false` to keep symbols for debugging. For distribution, select a
 target and keep stripping enabled.
 
 ```sh
-zig build -Dtarget=aarch64-macos -Dokevm=false -Doptimize=fast -Dstrip=true \
+zig build -Dtarget=aarch64-macos -Doptimize=fast -Dstrip=true \
   --prefix build/macos-arm64
-zig build -Dtarget=x86_64-linux-gnu -Dokevm=false -Doptimize=fast -Dstrip=true \
+zig build -Dtarget=x86_64-linux-gnu -Doptimize=fast -Dstrip=true \
   --prefix build/linux-amd64
 ```
 
@@ -271,13 +276,13 @@ jobs = 4
 
 ## Run Solidity tests
 
-Follow [Build and install](#build-and-install) to fetch the pinned engine.
-Builds in `debug` mode automatically use a sibling [okevm](https://github.com/okcontract/okevm)
-checkout at `../okevm`. Use `-Dokevm=false` to omit it or `-Dokevm=true`
-to require it in any build. To rebuild only the CLI and run a project, use
+For engine development, use `-Dlocal-okevm=true` to build against a
+sibling `../okevm` checkout. Both debug and release builds otherwise use
+the pinned engine.
+To rebuild only the CLI and run a project, use
 
 ```sh
-zig build build-cli -Dokevm=true -Doptimize=fast
+zig build build-cli -Doptimize=fast
 ./zig-out/bin/oksolc test --base-path /path/to/solidity-project
 ```
 
@@ -441,10 +446,11 @@ before contacting the provider and leaves the failure history intact.
 Run `oksolc test` to start a new run with proof verification.
 The `oksolc test --fork` option selects EVM execution rules.
 
-Run `zig build native-test-smoke -Dokevm=true -Doptimize=fast` to
-check the runner. To test both RPC modes locally with Anvil, run
-`zig build test-forks -Doksolc-bin=/absolute/path/to/oksolc` from the engine
-checkout.
+Run `zig build native-test-smoke -Doptimize=fast` to check the runner.
+For the separate Anvil integration tests, use Git with SHA-256 support and
+run `sh build_support/checkout-okevm.sh` to create a pinned sibling checkout.
+The script refuses to overwrite an existing directory. In that checkout, run
+`zig build test-forks -Doksolc-bin=/absolute/path/to/oksolc` to test both RPC modes.
 
 ## Install project libraries
 

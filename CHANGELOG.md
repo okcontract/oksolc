@@ -13,9 +13,9 @@ The default Solidity compatibility target remains `0.8.39`.
   Allow exact URLs with `--allow-fork-rpc` or explicit `--test-env` assignments
   to names ending in `_RPC` or `_RPC_URL`.
   Use `--trust-fork-rpc` when a trusted endpoint does not serve proofs.
-- Debug builds discover a sibling `../okevm` checkout automatically. Release
-  builds omit the runner by default. Run `sh build_support/checkout-okevm.sh`
-  to fetch the pinned engine and build with `-Dokevm=true` to include it.
+- Include native tests in the default CLI and Homebrew builds. Zig fetches
+  the pinned engine automatically. Use `-Dlocal-okevm=true` for a sibling
+  `../okevm` checkout or `-Dokevm=false` for a compiler-only build.
 
 ### Changed
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0
 # Copyright (C) 2026 OKcontract Pte. Ltd.
-"""Check the installed release against the changelog and local build paths."""
+"""Check the installed release, native runner, notices and local build paths."""
 
 import ctypes
 import json
@@ -29,6 +29,18 @@ def main():
     if libsolc.solidity_version().decode() != compatibility:
         raise ValueError('libsolc and the CLI report different versions')
 
+    fixture = Path(__file__).with_name('NativeIsolation.t.sol').resolve()
+    result = json.loads(subprocess.check_output([
+        cli, 'test', '--json', '--no-cache', '--solc-version', '0.8.36',
+        '--evm-version', 'osaka', '--fork', 'Osaka', '--match-test', 'testIsolatedCalls', fixture,
+    ], cwd=root))
+    if not result['passed'] or result['summary']['passed'] != 1:
+        raise ValueError(f'Installed native runner failed its isolation test: {result["summary"]}')
+    notices = root / 'zig-out/share/licenses/oksolc/okevm'
+    for name in ('LICENSE', 'NOTICE', 'third_party/secp256k1/COPYING'):
+        if not (notices / name).read_bytes():
+            raise ValueError(f'Empty engine notice: {name}')
+
     paths = [root, (root.parent / 'okevm').resolve(), Path.home()]
     for key in ('ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR', 'RUNNER_TEMP'):
         if os.getenv(key):
@@ -38,7 +50,7 @@ def main():
         for path in paths:
             if path != path.parent and os.fsencode(path) + b'/' in data:
                 raise ValueError(f'{artifact.name} contains a local build path')
-    print(f'Checked oksolc and libsolc {version} for version consistency and build paths')
+    print(f'Checked oksolc and libsolc {version}, native tests, engine notices and build paths')
 
 
 if __name__ == '__main__':

@@ -34,20 +34,8 @@ pub fn build(b: *std.Build) !void {
         "browser",
         "Include the web browser (requires Bun and TypeScript)",
     ) orelse false;
-    const okevm_enabled = b.option(bool, "okevm", "Include okevm for native Solidity tests (auto-detected in debug, off in release builds)") orelse detect: {
-        if (optimize != .debug) break :detect false;
-        const manifest = package.dependencies.okevm.path ++ "/build.zig.zon";
-        const path = try b.root.join(b.allocator, manifest);
-        path.root_dir.handle.access(b.graph.io, path.sub_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                b.dependOnDirectoryContents(b.path(".."));
-                break :detect false;
-            },
-            else => return err,
-        };
-        b.dependOnFileMetadata(b.path(manifest));
-        break :detect true;
-    };
+    const okevm_enabled = b.option(bool, "okevm", "Include native Solidity tests (default: true)") orelse true;
+    const local_okevm = b.option(bool, "local-okevm", "Use ../okevm instead of the pinned engine") orelse false;
     const strip_binaries = b.option(
         bool,
         "strip",
@@ -272,10 +260,11 @@ pub fn build(b: *std.Build) !void {
         },
     });
     cli_module.addOptions("cli_options", cli_options);
-    if (okevm_enabled) {
-        const engine = try b.dependencyLazy("okevm", .{ .target = target, .optimize = optimize });
-        cli_module.addImport("okevm", engine.module("evm"));
-    }
+    const engine = if (okevm_enabled)
+        try b.dependencyLazy(if (local_okevm) "local_okevm" else "okevm", .{ .target = target, .optimize = optimize })
+    else
+        null;
+    if (engine) |dep| cli_module.addImport("okevm", dep.module("evm"));
     if (browser_enabled) {
         const httpz_dependency = try b.dependencyLazy("httpz", .{ .target = target, .optimize = optimize });
         cli_module.addImport("httpz", httpz_dependency.module("httpz"));
@@ -294,6 +283,16 @@ pub fn build(b: *std.Build) !void {
         compiler_build_validation_identity,
     );
     const install_cli = b.addInstallArtifact(cli, .{});
+    if (engine) |dep| {
+        for ([_][]const u8{
+            "LICENSE",                   "NOTICE",                   "third_party/secp256k1/COPYING", "third_party/mcl/COPYRIGHT",
+            "third_party/c-kzg/LICENSE", "third_party/blst/LICENSE", "third_party/brotli/LICENSE",    "third_party/op-revm/LICENSE",
+            "third_party/base/LICENSE",
+        }) |file| {
+            const path = b.fmt("share/licenses/oksolc/okevm/{s}", .{file});
+            install_cli.step.dependOn(&b.addInstallFile(dep.path(file), path).step);
+        }
+    }
     dependOnValidation(&install_cli.step, cli_identity_validation);
     b.getInstallStep().dependOn(&install_cli.step);
     b.step("build-cli", "Install the oksolc CLI").dependOn(&install_cli.step);
@@ -441,7 +440,7 @@ pub fn build(b: *std.Build) !void {
     b.step("version-smoke", "Check product and solc-compatible version reporting").dependOn(&cli_version_smoke.step);
     cli_smoke_step.dependOn(&cli_version_smoke.step);
 
-    if (okevm_enabled) {
+    if (engine) |dep| {
         const isolation = b.addRunArtifact(cli);
         isolation.addArgs(&.{ "test", "--no-cache", "--solc-version", "0.8.36", "--evm-version", "osaka", "--fork", "Osaka" });
         isolation.addFileArg2(b.path("test/zig/cli/NativeIsolation.t.sol"), .{});
@@ -452,7 +451,6 @@ pub fn build(b: *std.Build) !void {
         dependOnValidation(&native_test_smoke.step, cli_identity_validation);
         const native_smoke = b.step("native-test-smoke", "Compile and run native Solidity fixtures");
         native_smoke.dependOn(&native_test_smoke.step);
-        const engine = try b.dependencyLazy("okevm", .{ .target = target, .optimize = optimize });
         const snapshots = b.addTest(.{
             .name = "native-snapshot-tests",
             .use_llvm = engine_llvm,
@@ -460,7 +458,7 @@ pub fn build(b: *std.Build) !void {
                 .root_source_file = b.path("src/cli/native_test_snapshot.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "okevm", .module = engine.module("evm") }},
+                .imports = &.{.{ .name = "okevm", .module = dep.module("evm") }},
             }),
         });
         native_smoke.dependOn(&b.addRunArtifact(snapshots).step);

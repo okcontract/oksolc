@@ -72,14 +72,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-Optional okevm engine
----------------------
+okevm engine
+------------
 
 The native Solidity test runner links okevm 0.1.0 from
 https://github.com/okcontract/okevm. Copyright 2026 OKcontract Pte. Ltd.
 The engine is licensed under the Apache License, Version 2.0. Its LICENSE,
 NOTICE and third_party directory include license texts and attributions for
-the engine and its bundled components.
+the engine and its bundled components. Builds with native tests install
+these notices in share/licenses/oksolc/okevm.
 
 
 Public-domain components

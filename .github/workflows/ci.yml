@@ -64,7 +64,7 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/oksolc-cache
           XDG_CONFIG_HOME: ${{ runner.temp }}/oksolc-config
         run: |
-          zig build install version-smoke native-test-smoke -Dokevm=true -Doptimize=fast -j2 --summary all
+          zig build install version-smoke native-test-smoke -Doptimize=fast -j2 --summary all
           python3 test/zig/cli/release_smoke.py
 
       - name: Verify the pinned host fixture with Forge

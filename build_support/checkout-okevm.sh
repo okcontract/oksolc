@@ -4,7 +4,12 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-revision=a8d1413d87532c89baba922760fa192b2f7d41eedc4b45018237675211e2b2ce
+# Use the same revision as the release package for the standalone integration tests.
+revision=$(sed -n 's|.*"https://github.com/okcontract/okevm/archive/\([0-9a-f]\{64\}\)\.tar\.gz".*|\1|p' build.zig.zon)
+if [ "${#revision}" -ne 64 ]; then
+    echo "Expected one pinned okevm revision in build.zig.zon." >&2
+    exit 1
+fi
 
 # Keep existing development checkouts untouched.
 if ! mkdir ../okevm; then
