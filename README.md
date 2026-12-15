@@ -228,11 +228,12 @@ explicit base path).
 AS of now, source paths must stay within the configured roots and cannot contain
 symlinks.
 
-Independent contract backends can compile in parallel. `--jobs` sets total
-concurrency, including the main thread:
+Independent contract backends compile in parallel by default, using up to
+two jobs including the main thread. Use `--jobs 1` to run serially or set a
+higher limit for large projects.
 
 ```sh
-oksolc compile --parallel --jobs 4 Contract.sol Library.sol
+oksolc compile --jobs 4 Contract.sol Library.sol
 ```
 
 Add `--progress` for terminal progress, or `--profile-optimizer FILE` to save
@@ -261,11 +262,10 @@ optimizer_runs = 200
 Then run `forge build` as usual. Run `forge clean` first if you need to rebuild
 artifacts produced by a previous compiler.
 
-To enable parallel compilation for the project, add an `oksolc.toml` alongside
-`foundry.toml`:
+To change the default job limit for the project, add an `oksolc.toml`
+alongside `foundry.toml`. Set `parallel = false` to run serially.
 
 ```toml
-parallel = true
 jobs = 4
 ```
 
@@ -376,6 +376,12 @@ The runner discovers Solidity suites under the configured test directory
 Use `--base-path PATH` to select another project or pass a specific source
 file. See `oksolc test --help` for campaign limits, seeds, filters, and worker
 settings.
+
+`oksolc test` uses the same job limit for compilation and test execution.
+Use `--jobs N` to set both limits, or `--test-jobs N` to override only the
+test worker count. The phases run in sequence unless you pass `--overlap`,
+which reserves a worker for early tests within the larger of the two
+limits. `--show-logs` runs tests serially.
 
 Use `/// forge-config: default.fuzz.runs = 32` on a contract or test to
 override its fuzz count. The runner resolves `invariant.runs` and
@@ -525,21 +531,19 @@ containing that file or a `.git` marker, or the current directory if neither
 exists. Commands accepting `--base-path` use that path as the project root.
 
 User defaults live in `$XDG_CONFIG_HOME/oksolc/config.toml`, normally
-`~/.config/oksolc/config.toml`. Project settings override user defaults, with
-one exception: persistent compiler caching must be enabled in the user
-configuration, outside the repository:
-
-```toml
-cache = true
-```
+`~/.config/oksolc/config.toml`. Project settings override user defaults.
+A project cannot re-enable caching if the user has disabled it.
 
 Every compilation uses the incremental compiler. Long-running `serve` and
-`watch` sessions reuse work in memory; persistent caching allows reuse between
-processes. Each project’s cache is stored under
+`watch` sessions reuse work in memory. Persistent caching is on by default
+and allows reuse between processes. Each project’s cache is stored under
 `$XDG_CACHE_HOME/oksolc/projects-v2`, normally `~/.cache/oksolc/projects-v2`,
 and authenticated with a local key created in the user configuration directory.
+When those locations are unavailable or inside the checkout, compilation
+continues in memory. Cached test builds still execute the selected tests.
 
-Use `--no-cache` or set `cache = false` in `oksolc.toml` to disable persistence.
+Use `--no-cache` for one invocation or set `cache = false` in the user
+configuration or `oksolc.toml` to disable persistence.
 Browser snapshots are saved separately, so they remain available with caching
 off.
 
@@ -555,7 +559,7 @@ Cache limits can also be set in `oksolc.toml`. The defaults are:
 
 ```toml
 cache-max-entries = 102400
-cache-max-bytes = "16GiB"
+cache-max-bytes = "2GiB"
 cache-busy-timeout-ms = 250
 ```
 

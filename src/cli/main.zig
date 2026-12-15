@@ -63,8 +63,8 @@ const compile_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the compile command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Enable parallel compilation (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--progress                      Display compilation progress on a terminal.
     \\--profile-optimizer <FILE>      Write request-scoped phase/pass timings as JSON.
     \\--no-cache                     Do not read or write the persistent SQLite cache.
@@ -85,8 +85,8 @@ const standard_json_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the standard-json command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Enable parallel compilation (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--progress                      Display compilation progress on a terminal.
     \\--profile-optimizer <FILE>      Write request-scoped phase/pass timings as JSON.
     \\--no-cache                     Do not read or write the persistent SQLite cache.
@@ -126,7 +126,9 @@ const test_params = clap.parseParamsComptime(
     \\--invariant-runs <COUNT>         Independent invariant sequences (default: 256). Zero marks selected invariants unsupported (exit 1).
     \\--invariant-depth <COUNT>        Calls per invariant sequence (default: 500). Zero marks selected invariants unsupported (exit 1).
     \\--invariant-fail-on-revert       Fail when a handler call reverts.
-    \\--test-jobs <COUNT>              Concurrent test workers (default: project jobs, or 1).
+    \\--parallel                      Enable parallel compilation (default).
+    \\-j, --jobs <JOBS>               Compiler and test worker limit (default: up to 2).
+    \\--test-jobs <COUNT>             Override the test worker limit.
     \\--rerun <TEXT>                  Run the exact source:contract.signature case in the original project.
     \\--rerun-failed                  Retry all unsuccessful cases from the last completed test run.
     \\--overlap                       Start ready test suites while compiling later contracts.
@@ -151,6 +153,7 @@ const test_params = clap.parseParamsComptime(
 );
 
 const test_parsers = .{
+    .JOBS = clap.parsers.int(usize, 10),
     .PATH = clap.parsers.string,
     .FORK = clap.parsers.string,
     .EVM = clap.parsers.string,
@@ -172,8 +175,8 @@ const browse_params = clap.parseParamsComptime(
     \\--import-output <FILE>          Browse existing output with --request, without recompiling.
     \\--database <FILE>               Snapshot database (default: <project>/.oksolc/browser.sqlite; :memory: for ephemeral).
     \\--port <PORT>                   Localhost port (default: 8080).
-    \\--parallel                      Compile with bounded parallel jobs.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel).
+    \\--parallel                      Enable parallel compilation (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--profile-optimizer <FILE>      Write compiler profiling data.
     \\--no-cache                     Disable the persistent compiler cache.
     \\--base-path <PATH>              Root for compiler source lookups.
@@ -202,8 +205,8 @@ const serve_params = clap.parseParamsComptime(
     \\--stdio                         Serve framed Standard JSON requests instead of watching sources.
     \\--source-path <PATH>            Project source directory (default: source-path in oksolc.toml, or src).
     \\--poll-ms <MILLISECONDS>        Source polling interval (default: 250).
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Enable parallel compilation (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--no-cache                     Do not read or write the persistent SQLite cache.
     \\--allow-paths <PATHS>           Additional allowed roots; not searched (comma-separated).
     \\--base-path <PATH>              Root for Standard JSON source lookups.
@@ -226,8 +229,8 @@ const watch_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the watch command.
     \\-o, --output <FILE>             Replace FILE with the latest Standard JSON output.
-    \\--parallel                      Compile independent contract backends in parallel.
-    \\-j, --jobs <JOBS>               Total compiler jobs (requires --parallel; default: at most 2).
+    \\--parallel                      Enable parallel compilation (default).
+    \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--poll-ms <MILLISECONDS>        Poll interval (default: 250).
     \\--once                          Compile once and exit (useful for automation).
     \\--no-cache                     Do not read or write the persistent SQLite cache.
@@ -645,14 +648,14 @@ fn nativeTestCommand(
     var project = try resolveParallelOptions(
         init,
         .{ .base_path = args.@"base-path", .additional_config = test_config.config_filename },
-        false,
-        null,
+        args.parallel != 0,
+        args.jobs,
         global_no_cache or args.@"no-cache" != 0,
     );
     defer project.deinit();
-    const test_jobs: usize = if (args.@"test-jobs") |count| count else if (project.enabled) project.jobs orelse defaultParallelJobs() else 1;
+    const compile_jobs = project.jobs orelse 1;
+    const test_jobs: usize = if (args.@"test-jobs") |count| count else compile_jobs;
     if (test_jobs == 0) return error.InvalidJobCount;
-    const compile_jobs = if (project.enabled) project.jobs orelse defaultParallelJobs() else 1;
     var discovery = std.heap.ArenaAllocator.init(init.gpa);
     defer discovery.deinit();
     const scratch = discovery.allocator();
@@ -1194,8 +1197,7 @@ fn serveCommand(
             .source_path = if (prefix.len == 0) "." else prefix,
             .snapshot = .{ .state = .{ .phase = .starting }, .latest = if (store) |*value| try value.latest() else null },
         };
-        // Browser snapshots resume by default. Other compiler artifacts retain
-        // their separate opt-in policy; no-cache skips every persistent reuse.
+        // Browser snapshots have a separate reuse policy. --no-cache skips both.
         const resume_key = if (store != null and !global_no_cache and result.args.@"no-cache" == 0 and solidity.incremental.CompilerFingerprint.current().isPersistentSafe())
             options.cache.authentication_key orelse loadOrCreateCacheAuthenticationKey(init, options.security_root) catch |err| switch (err) {
                 error.OutOfMemory, error.InvalidCacheAuthenticationKey => return err,
@@ -2089,10 +2091,7 @@ fn resolveParallelOptions(
     errdefer init.gpa.free(security_root);
     const config = try loadProjectConfig(init, project_root, security_root);
     defer config.deinit(init.gpa);
-    const enabled = cli_parallel or (config.parallel orelse false);
-    const jobs = cli_jobs orelse config.jobs;
-    if (!enabled and jobs != null) return error.JobsRequireParallel;
-    if (jobs) |count| if (count == 0) return error.InvalidJobCount;
+    const jobs = try resolveJobs(config, cli_parallel, cli_jobs);
     const default_store_options: solidity.incremental.SqliteStoreOptions = .{};
     const cache_requested = persistentCacheEnabled(config, cli_no_cache);
     const authentication_key = if (cache_requested)
@@ -2108,8 +2107,8 @@ fn resolveParallelOptions(
         .allocator = init.gpa,
         .project_root = project_root,
         .security_root = security_root,
-        .enabled = enabled,
-        .jobs = jobs,
+        .enabled = jobs > 1,
+        .jobs = if (jobs > 1) jobs else null,
         .source_path = source_path,
         .cache = .{
             .enabled = cache_requested and authentication_key != null,
@@ -2136,7 +2135,16 @@ fn loadProjectConfig(
     const user_config_path = try userConfigPathAlloc(init);
     defer if (user_config_path) |path| init.gpa.free(path);
     if (user_config_path) |path| {
-        if (try loadConfigFile(init, path)) |user_config| {
+        const loaded = loadConfigFile(init, path) catch |err| switch (err) {
+            // An inaccessible user directory cannot supply cache settings or
+            // a key. Compile in memory without masking configuration errors.
+            error.NotDir, error.AccessDenied => unavailable: {
+                config.cache = false;
+                break :unavailable null;
+            },
+            else => return err,
+        };
+        if (loaded) |user_config| {
             defer user_config.deinit(init.gpa);
             const canonical_path = try std.Io.Dir.cwd().realPathFileAlloc(
                 init.io,
@@ -2171,9 +2179,7 @@ fn loadProjectConfig(
     return config;
 }
 
-/// Project-controlled configuration may disable a user-authorized cache, but
-/// cannot opt into persistence on its own. The opt-in trust decision belongs
-/// to the user configuration stored outside the repository.
+/// A project may disable the default cache but cannot undo a user's opt-out.
 fn restrictProjectCacheOptIn(project: ProjectConfig) ProjectConfig {
     var restricted = project;
     if (restricted.cache == true) restricted.cache = null;
@@ -2267,7 +2273,7 @@ fn parseProjectConfig(
 }
 
 fn persistentCacheEnabled(config: ProjectConfig, cli_no_cache: bool) bool {
-    return !cli_no_cache and (config.cache orelse false);
+    return !cli_no_cache and (config.cache orelse true);
 }
 
 fn tomlBoolean(value: *const toml.Value) ?bool {
@@ -2625,6 +2631,8 @@ fn loadOrCreateCacheAuthenticationKey(
     defer init.gpa.free(path);
     const directory_path = std.Io.Dir.path.dirname(path) orelse
         return error.CacheAuthenticationUnavailable;
+    if (!try canPrepareCacheDirectory(init.gpa, init.io, directory_path, security_root))
+        return error.CacheAuthenticationUnavailable;
     var directory = try std.Io.Dir.cwd().createDirPathOpen(
         init.io,
         directory_path,
@@ -2638,8 +2646,6 @@ fn loadOrCreateCacheAuthenticationKey(
         },
     );
     defer directory.close(init.io);
-    try directory.setPermissions(init.io, secure_directory_permissions);
-
     const canonical_directory = try std.Io.Dir.cwd().realPathFileAlloc(
         init.io,
         directory_path,
@@ -2648,6 +2654,7 @@ fn loadOrCreateCacheAuthenticationKey(
     defer init.gpa.free(canonical_directory);
     if (pathContainedBy(security_root, canonical_directory))
         return error.CacheAuthenticationKeyInsideProject;
+    try directory.setPermissions(init.io, secure_directory_permissions);
 
     const filename = std.Io.Dir.path.basename(path);
     var generated: solidity.incremental.CacheAuthenticationKey = undefined;
@@ -2928,15 +2935,37 @@ fn prepareArtifactCacheDirectory(io: std.Io, database_path: []const u8) bool {
     return true;
 }
 
+/// Check the nearest existing ancestor before creating directories or changing
+/// permissions. An automatic cache miss must never create files in a checkout.
+fn canPrepareCacheDirectory(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, security_root: []const u8) !bool {
+    if (pathContainedBy(security_root, directory)) return false;
+    var ancestor = directory;
+    while (true) {
+        const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, ancestor, allocator) catch |err| switch (err) {
+            error.FileNotFound => {
+                const parent = std.Io.Dir.path.dirname(ancestor) orelse return false;
+                if (parent.len >= ancestor.len) return false;
+                ancestor = parent;
+                continue;
+            },
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        defer allocator.free(canonical);
+        return std.mem.eql(u8, ancestor, canonical) and !pathContainedBy(security_root, canonical);
+    }
+}
+
 fn prepareTrustedArtifactCacheDirectory(
     allocator: std.mem.Allocator,
     io: std.Io,
     database_path: []const u8,
     security_root: []const u8,
 ) !bool {
-    if (!prepareArtifactCacheDirectory(io, database_path)) return false;
     const directory_path = std.Io.Dir.path.dirname(database_path) orelse
         return false;
+    if (!try canPrepareCacheDirectory(allocator, io, directory_path, security_root)) return false;
+    if (!prepareArtifactCacheDirectory(io, database_path)) return false;
     const canonical_directory = std.Io.Dir.cwd().realPathFileAlloc(
         io,
         directory_path,
@@ -2948,6 +2977,12 @@ fn prepareTrustedArtifactCacheDirectory(
     defer allocator.free(canonical_directory);
     return std.mem.eql(u8, directory_path, canonical_directory) and
         !pathContainedBy(security_root, canonical_directory);
+}
+
+fn resolveJobs(config: ProjectConfig, cli_parallel: bool, cli_jobs: ?usize) !usize {
+    if (cli_jobs) |jobs| return if (jobs == 0) error.InvalidJobCount else jobs;
+    if (!cli_parallel and config.parallel == false) return 1;
+    return config.jobs orelse defaultParallelJobs();
 }
 
 fn defaultParallelJobs() usize {
@@ -3460,11 +3495,11 @@ fn writeMainHelp(io: std.Io) !void {
         \\usage:
         \\  oksolc --standard-json [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--no-cache]
         \\  oksolc browse [--request FILE | SOURCE...] [--import-output FILE] [--database FILE] [--port 8080]
-        \\  oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
-        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
+        \\  oksolc compile [-o FILE] [--parallel] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
+        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
     ++ (if (native_tests_enabled) "\n  oksolc test [OPTIONS] [SOURCE...]" else "") ++ "\n" ++
-        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]
-        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
+        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache]
+        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
         \\  oksolc cache stats
         \\  oksolc cache prune [--max-bytes SIZE] [--max-entries ENTRIES]
         \\  oksolc install [--base-path PATH] [--jobs JOBS]
@@ -3482,7 +3517,7 @@ fn writeMainHelp(io: std.Io) !void {
 fn writeCompileHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
-        "usage: oksolc compile [-o FILE] [--parallel [-j JOBS]] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
+        "usage: oksolc compile [-o FILE] [--parallel] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &compile_params, .{});
 }
@@ -3491,7 +3526,7 @@ fn writeStandardJsonHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache] [--progress] " ++
+            "[--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache] [--progress] " ++
             "[--profile-optimizer FILE] [INPUT]\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &standard_json_params, .{});
@@ -3501,7 +3536,7 @@ fn writeServeHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] [--no-cache]\n\n" ++
+            "[--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache]\n\n" ++
             "Watch source-path in oksolc.toml (default: src), compiling roots and used imports.\n" ++
             "Emit Standard JSON per line. Use --browse for a private link to live snapshots on 127.0.0.1 (default port 8080).\n" ++
             "--stdio selects Content-Length framed requests instead.\n\n",
@@ -3514,7 +3549,7 @@ fn writeWatchHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel [-j JOBS]] " ++
+            "[--allow-paths PATHS] [--parallel] [-j JOBS] " ++
             "[--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT\n\n" ++
             "Watch a Standard JSON file. Without -o, each compact response is written to stdout.\n\n",
     );
@@ -3953,6 +3988,13 @@ test "filesystem source loader enforces a per-request total byte limit" {
 test "default parallel job policy is bounded and nonzero" {
     try std.testing.expect(defaultParallelJobs() >= 1);
     try std.testing.expect(defaultParallelJobs() <= max_default_parallel_jobs);
+    try std.testing.expectEqual(defaultParallelJobs(), try resolveJobs(.{}, false, null));
+    try std.testing.expectEqual(3, try resolveJobs(.{ .jobs = 3 }, false, null));
+    const serial: ProjectConfig = .{ .parallel = false, .jobs = 4 };
+    try std.testing.expectEqual(1, try resolveJobs(serial, false, null));
+    try std.testing.expectEqual(4, try resolveJobs(serial, true, null));
+    try std.testing.expectEqual(2, try resolveJobs(serial, false, 2));
+    try std.testing.expectError(error.InvalidJobCount, resolveJobs(.{}, false, 0));
 }
 
 test "project config accepts parallel and cache policy" {
@@ -4009,8 +4051,9 @@ test "source path config owns merged strings and rejects escaping paths" {
     try std.testing.expectError(error.InvalidProjectConfig, parseProjectConfig(std.testing.allocator, "source-path = false\n"));
 }
 
-test "persistent cache is opt-in and the CLI disable takes precedence" {
-    try std.testing.expect(!persistentCacheEnabled(.{}, false));
+test "persistent cache is on by default and either opt-out takes precedence" {
+    try std.testing.expect(persistentCacheEnabled(.{}, false));
+    try std.testing.expect(!persistentCacheEnabled(.{}, true));
     try std.testing.expect(!persistentCacheEnabled(.{ .cache = false }, false));
     try std.testing.expect(persistentCacheEnabled(.{ .cache = true }, false));
     try std.testing.expect(!persistentCacheEnabled(.{ .cache = true }, true));
@@ -4269,7 +4312,7 @@ test "artifact cache directory rejects a symlink without changing its target" {
     );
 }
 
-test "project config overrides user defaults except for cache opt-in" {
+test "project config overrides user defaults but cannot force caching" {
     const merged = try mergeProjectConfig(
         std.testing.allocator,
         .{

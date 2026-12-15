@@ -19,6 +19,10 @@ The default Solidity compatibility target remains `0.8.39`.
 
 ### Changed
 
+- Compile and run native tests with up to two jobs by default. Use
+  `--jobs 1` or `parallel = false` to run serially.
+- Enable persistent compiler caching by default with a 2 GiB logical limit
+  per project. Honor `--no-cache` and user or project `cache = false`.
 - Escape control characters in compiler progress labels and remapping
   diagnostics from `oksolc install`.
 - Bound canonical JSON object sorting to O(n log n) key comparisons while

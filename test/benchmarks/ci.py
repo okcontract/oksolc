@@ -100,10 +100,7 @@ def main():
         version = compare.compiler_version((str(compiler), "--solc-version", compare.EXPECTED_REFERENCE_VERSION, "--version"))
         if compare.EXPECTED_ZIG_VERSION not in version:
             raise RuntimeError(f"unexpected compiler version: {version}")
-        command = [str(compiler), "standard-json", "--no-cache", "--solc-version", compare.EXPECTED_REFERENCE_VERSION]
-        if options.jobs > 1:
-            command.extend(("--parallel", "--jobs", str(options.jobs)))
-        command.append("-")
+        command = compare.oksolc_command(compiler, options.jobs, compare.EXPECTED_REFERENCE_VERSION)
         report = {
             "schema_version": 1,
             "started_at": datetime.now(timezone.utc).isoformat(),

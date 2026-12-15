@@ -105,10 +105,7 @@ def validate_output(raw: bytes, request: dict) -> list[tuple[str, str, str]]:
 
 
 def run_compiler(binary: Path, request: Path, jobs: int) -> dict[str, object]:
-    arguments = [str(binary), "standard-json", "--no-cache"]
-    if jobs != 1:
-        arguments.extend(("--parallel", "--jobs", str(jobs)))
-    arguments.append("-")
+    arguments = compare.oksolc_command(binary, jobs)
 
     request_value = json.loads(request.read_bytes())
     with (request.open("rb") as standard_json,

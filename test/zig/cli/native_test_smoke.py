@@ -1916,6 +1916,34 @@ contract IndependentTest {
     assert permitted.returncode == 0 and '2 passed' in permitted.stdout, permitted
 
 
+def check_job_defaults(compiler, project, env):
+    write_project(project, '''
+contract A { function testA() external pure {} }
+contract B { function testB() external pure {} }
+contract C { function testC() external pure {} }
+''')
+
+    def execute(*flags):
+        result = subprocess.run([compiler, 'test', *flags], cwd=project, text=True,
+                                env=env, capture_output=True, timeout=90)
+        assert result.returncode == 0 and '3 passed' in result.stdout, result
+        return result
+
+    cold = execute()
+    defaults = re.search(r'Compile \(up to ([12]) worker', cold.stderr)
+    assert defaults and f'Test 3 cases (up to {defaults[1]} worker' in cold.stderr, cold
+    assert 'Compile cached' in execute('--jobs', '1').stdout
+    serial = execute('-j', '1', '--no-cache')
+    assert 'Compile (up to 1 worker)' in serial.stderr and 'Test 3 cases (up to 1 worker)' in serial.stderr, serial
+    (project / 'oksolc.toml').write_text('jobs = 3\ncache = false\n')
+    configured = execute('--test-jobs', '2')
+    assert 'Compile (up to 3 workers)' in configured.stderr, configured
+    assert 'Test 3 cases (up to 2 workers)' in configured.stderr, configured
+    (project / 'oksolc.toml').write_text('parallel = false\n')
+    assert execute('--no-cache').stderr.count('up to 1 worker)') == 2
+    assert execute('--jobs', '3', '--no-cache').stderr.count('up to 3 workers)') == 2
+
+
 def check_file_lines(compiler, project, env):
     write_project(project, r'''
 interface Vm {
@@ -2076,9 +2104,7 @@ def main():
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'),
                    XDG_CACHE_HOME=str(root / 'cache'), FOUNDRY_PROFILE='default')
         env.pop('OKSOLC_CACHE_AUTH_KEY', None)
-        config_home = Path(env['XDG_CONFIG_HOME']) / 'oksolc'
-        config_home.mkdir(parents=True, exist_ok=True)
-        (config_home / 'config.toml').write_text('cache = true\n')
+        check_job_defaults(compiler, root / 'defaults', env)
         check_assertion_flags(compiler, root / 'assertions', env)
         check_revert_expectations(compiler, root / 'revert-expectations', env)
         check_persistent_writes(compiler, root / 'writes', env)

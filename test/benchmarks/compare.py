@@ -210,6 +210,16 @@ def resolve_executable(value: str) -> Path:
     return Path(found).resolve()
 
 
+def oksolc_command(binary: Path, jobs: int, target: str | None = None) -> list[str]:
+    """Always pass the measured job count, including serial comparisons."""
+    args = [str(binary), "standard-json", "--no-cache"]
+    if target is not None:
+        args.extend(("--solc-version", target))
+    # Older baseline binaries require --parallel with an explicit --jobs.
+    args.extend(("--parallel", "--jobs", str(jobs), "-"))
+    return args
+
+
 def compiler_version(command: Sequence[str]) -> str:
     verify_executable(command[0])
     completed = subprocess.run(
@@ -893,11 +903,7 @@ def main() -> int:
         reference_command = (
             None if reference is None else (str(reference), "--standard-json")
         )
-        zig_command_parts = [str(zig), "standard-json", "--no-cache", "--solc-version", target]
-        if options.zig_parallel:
-            zig_command_parts.extend(("--parallel", "--jobs", str(zig_jobs)))
-        zig_command_parts.append("-")
-        zig_command = tuple(zig_command_parts)
+        zig_command = tuple(oksolc_command(zig, zig_jobs, target))
         results: dict[str, Any] = {}
         summary_report: dict[str, Any] = {}
 
