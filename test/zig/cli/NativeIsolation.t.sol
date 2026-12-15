@@ -84,6 +84,7 @@ contract NativeIsolationTest {
 }
 
 interface SnapshotVm {
+    function cool(address target) external;
     function snapshotState() external returns (uint256);
     function revertToState(uint256 id) external returns (bool);
     function revertToStateAndDelete(uint256 id) external returns (bool);
@@ -127,6 +128,40 @@ contract NativeSnapshotTest {
         uint256 current = vm.snapshotState();
         this.checkSnapshotAccesses(current, 22);
         this.checkSnapshotAccesses(setupId, 0);
+    }
+
+    function accessCost(address target) internal view returns (uint256 cost) {
+        assembly {
+            let start := gas()
+            mstore(0, extcodesize(target))
+            cost := sub(start, gas())
+        }
+    }
+
+    function checkSenderCooling() public {
+        require(accessCost(msg.sender) < 1000, "sender started cold");
+        vm.cool(msg.sender);
+        require(accessCost(msg.sender) >= 2500, "sender stayed warm");
+        require(accessCost(msg.sender) < 1000, "access did not warm sender");
+    }
+
+    function testSenderCooling() public {
+        checkSenderCooling();
+    }
+
+    function testSelfCallCooling() public {
+        // In an isolated self-call, the sender and recipient are the same account.
+        this.checkSenderCooling();
+    }
+
+    function testSnapshotRecipientWarmth() public {
+        require(accessCost(address(this)) < 1000);
+        vm.cool(address(this));
+        uint256 id = vm.snapshotState();
+        require(accessCost(address(this)) >= 2500);
+        require(accessCost(address(this)) < 1000);
+        require(vm.revertToState(id));
+        require(accessCost(address(this)) >= 2500);
     }
 
     function checkBaseline() internal view {

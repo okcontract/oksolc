@@ -61,6 +61,7 @@ pub const Host = struct {
     writes: @import("native_test_writes.zig").Writes = .{},
     mocks: Mocks = .{},
     files: Files = .{},
+    callers: std.ArrayList(u160) = .empty,
     snapshots: std.ArrayList(?*Snapshot) = .empty,
     snapshot_deletions: std.ArrayList(usize) = .empty,
     last_call_gas: ?evm.TestHost.Gas = null,
@@ -165,6 +166,7 @@ pub const Host = struct {
         self.writes.deinit(self.allocator);
         self.mocks.deinit(self.allocator);
         self.files.deinit(self.allocator);
+        self.callers.deinit(self.allocator);
         self.dropSnapshots(0);
         self.snapshots.deinit(self.allocator);
         self.snapshot_deletions.deinit(self.allocator);
@@ -187,6 +189,7 @@ pub const Host = struct {
         self.last_call_gas = null;
         self.last_frame_gas = null;
         self.recorded_logs = null;
+        self.callers.clearRetainingCapacity();
         self.storage.clearRetainingCapacity();
         self.assume_call_depth = null;
     }
@@ -366,7 +369,8 @@ pub const Host = struct {
                 self.captureFailure(tx.world);
                 try self.fixture.journalSnapshotBlock(tx, changes_fork, snapshot.block_hash_head);
                 try self.forks.restoreSnapshot(tx);
-                try snapshot_state.restore(tx, &snapshot.state);
+                const callers = try self.activeCallers(request.depth, request.caller);
+                try snapshot_state.restore(tx, &snapshot.state, callers);
                 try self.writes.noteRestore(tx, request.depth);
                 env.* = snapshot.environment;
                 self.fixture.block_hash_head = snapshot.block_hash_head;
@@ -735,8 +739,19 @@ pub const Host = struct {
         }
     }
 
+    // Ordinary calls and creates pass through beforeCall. Cheatcodes go
+    // directly to dispatch. A new caller at a depth replaces any completed
+    // sibling, leaving exactly the ancestors that will resume after restore.
+    fn activeCallers(self: *Host, depth: u16, caller: u160) ![]const u160 {
+        if (depth == 0) return &.{};
+        self.callers.shrinkRetainingCapacity(depth - 1);
+        try self.callers.append(self.allocator, caller);
+        return self.callers.items;
+    }
+
     fn beforeCall(context: ?*anyopaque, entry: evm.TestHost.CallEntry) !evm.TestHost.CallerOverride {
         const self: *Host = @ptrCast(@alignCast(context.?));
+        _ = try self.activeCallers(entry.depth, entry.caller);
         try self.expected_events.capture(self.allocator, entry);
         self.expected_calls.observe(entry);
         const response = self.mocks.response(entry);

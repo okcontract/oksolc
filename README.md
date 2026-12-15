@@ -333,6 +333,17 @@ changes. When a later test restores a `setUp()` snapshot, the runner has
 already applied the snapshot's account deletions and cleared its transient
 storage. The snapshot retains its warm account and storage accesses.
 
+The test sender and recipient start warm. `vm.cool` can cool either account,
+including a contract that calls itself in isolation. Precompiles and the
+block beneficiary stay warm.
+
+After a `setUp()` snapshot restore, contracts on the current call stack
+stay loaded. For example, a test can call `vm.cool(address(this))` and then
+send itself a signed transaction with `vm.executeTransaction`. Its next
+`EXTCODESIZE` pays the cold access cost, as in Forge 1.10.0. Forge 1.10.1
+warms the account again. For accounts loaded only during `setUp()`, the
+runner clears that history as Forge 1.10.1 does.
+
 After a caught revert the runner reapplies signed balance changes to the
 caller's restored balances. If a debit would overdraw an account or a credit
 would overflow its balance, the test fails before any changes are replayed.

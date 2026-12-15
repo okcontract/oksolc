@@ -577,6 +577,21 @@ interface Vm {
     function revertToState(uint256) external returns (bool);
     function store(address, bytes32, bytes32) external;
 }
+function accessCost(address account) view returns (uint256 cost) {
+    assembly {
+        let start := gas()
+        mstore(0, extcodesize(account))
+        cost := sub(start, gas())
+    }
+}
+contract SetupRestorer {
+    function restore(Vm vm, uint256 id, bytes calldata payment) external {
+        require(vm.revertToState(id));
+        vm.cool(address(this));
+        vm.executeTransaction(payment);
+        require(accessCost(address(this)) >= 2500, "signed payment warmed the helper");
+    }
+}
 contract SignedTest {
     Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
     // Chain 31337, nonce zero. The 21k transaction sends one wei to 0xbeef.
@@ -593,10 +608,12 @@ contract SignedTest {
     address constant authority = 0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF;
     bytes constant authorized = hex"04f8c5827a69800107830249f09400000000000000000000000000000000000023458080c0f85ef85c827a699400000000000000000000000000000000000045678080a0c3c3b8c41ef0af161ebd85085e4473d91734faa0e4ee30338c93ec3c1bc42332a012dc9b82cea762cea4a90121c43dd0b9dfa2ccb4f107af863ac5f634b6602f5c80a059df2ea3a241c4eebfceea65ddf0c565c1bbd87aae7d05c67b6e522790a16de8a05a96b5186107d969a804478eb25df30368eff0c16470365bb175bce8fe88ed00";
     uint256 parentValue;
+    uint256 setupSnapshot;
 
     function setUp() external {
         vm.deal(payer, 1 ether);
         vm.deal(sender, 1 ether);
+        setupSnapshot = vm.snapshotState();
     }
     function testHalt() external {
         vm.etch(address(0xbeef), hex"fe");
@@ -786,13 +803,6 @@ contract SignedTest {
     function testAuthorizationSurvivesHalt() external {
         checkAuthorization(hex"fe", "vm.executeTransaction: transaction halted: InvalidFEOpcode");
     }
-    function accessCost(address account) internal view returns (uint256 cost) {
-        assembly {
-            let start := gas()
-            mstore(0, extcodesize(account))
-            cost := sub(start, gas())
-        }
-    }
     function testTransactionWarmth() external {
         require(address(0xbeef).code.length == 0);
         vm.cool(address(0xbeef));
@@ -800,6 +810,52 @@ contract SignedTest {
         // Address constants can add different instruction costs around EXTCODESIZE.
         require(accessCost(payer) < 1000);
         require(accessCost(address(0xbeef)) >= 2500);
+    }
+    function ping() external pure returns (uint256) { return 42; }
+    function snapshotInChild() external returns (uint256) { return vm.snapshotState(); }
+    function checkCooledHarness(bool useStaticCall) internal {
+        // From sender at nonce zero, calling ping() at the default suite address.
+        bytes memory envelope = hex"f8668001830186a0947fa9385be102ac3eac297483dd6233d62b3e149680845c36b18682f4f6a016acb2fd1fc9eb28872042648fc3703c9d45ed152d3173c4b433019a73fc1139a00b2d9e4afee9beea1dde90b46e4910c4690bb1a83c831d1f668438693595722a";
+        if (useStaticCall) require(this.ping() == 42);
+        else vm.cool(address(this));
+        require(abi.decode(vm.executeTransaction(envelope), (uint256)) == 42);
+        require(accessCost(address(this)) >= 2500, "signed call warmed the harness");
+        require(accessCost(address(this)) < 1000, "access did not warm the harness");
+    }
+    function testCooledHarness() external {
+        checkCooledHarness(false);
+    }
+    /// forge-config: default.isolate = true
+    function testCooledHarnessAfterStaticCall() external {
+        checkCooledHarness(true);
+    }
+    function testCooledHarnessAfterRestore() external {
+        uint256 id = this.snapshotInChild();
+        require(vm.revertToState(id));
+        checkCooledHarness(false);
+    }
+    function restoreAndCheckHarness(uint256 id) public {
+        require(vm.revertToState(id));
+        checkCooledHarness(false);
+    }
+    function testCooledHarnessAfterSetupRestore() external {
+        restoreAndCheckHarness(setupSnapshot);
+    }
+    function testCooledHarnessInSelfCall() external {
+        this.restoreAndCheckHarness(setupSnapshot);
+    }
+    function testCooledCallersAfterHelperRestore() external {
+        // Restoration removes the helper's temporary code before the 21k payment.
+        vm.etch(address(0xbeef), type(SetupRestorer).runtimeCode);
+        SetupRestorer(address(0xbeef)).restore(vm, setupSnapshot, payment);
+        checkCooledHarness(false);
+    }
+    function testSetupLoadsExpire() external {
+        require(vm.revertToState(setupSnapshot));
+        // Only setUp loaded the sender, so the signed call should warm it.
+        vm.cool(sender);
+        vm.executeTransaction(request);
+        require(accessCost(sender) < 1000, "setup loaded history carried over");
     }
     function testValueOnly() external {
         vm.deal(payer, 1);
@@ -856,6 +912,10 @@ contract SignedTest {
         'testSuccessfulTransactionSurvivesParentRevert()': 'passed',
         'testStorageSurvivesParentRevert()': 'passed', 'testNestedCreate(bool)': 'passed',
         'testOrderedWritesAndSnapshot()': 'passed', 'testTransactionWarmth()': 'passed',
+        'testCooledHarness()': 'passed', 'testCooledHarnessAfterRestore()': 'passed',
+        'testCooledHarnessAfterSetupRestore()': 'passed', 'testSetupLoadsExpire()': 'passed',
+        'testCooledHarnessInSelfCall()': 'passed', 'testCooledCallersAfterHelperRestore()': 'passed',
+        'testCooledHarnessAfterStaticCall()': 'passed',
         'testSignedNonceAfterSnapshotRollback()': 'passed', 'testSignedPaymentAfterSnapshotRollback()': 'passed',
         'testReplayMissingFunds()': 'failed', 'testReplayRecipientFull()': 'failed', 'testReplayExactLimits()': 'passed',
         'testAuthorizationAfterSnapshotRollback()': 'passed', 'testNestedPaymentAfterSnapshotRollback(bool)': 'passed',

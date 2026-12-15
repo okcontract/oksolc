@@ -1406,6 +1406,7 @@ fn deploy(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     const tx = try world.begin(.{
         .sender = sender,
         .recipient = null,
+        .warmth = .test_harness,
         .fork = rules.fork,
         .profile = rules.profile,
         .coinbase = @truncate(mark.context.environment.coinbase),
@@ -1439,6 +1440,7 @@ fn invoke(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     const tx = try world.begin(.{
         .sender = caller,
         .recipient = to,
+        .warmth = .test_harness,
         .fork = rules.fork,
         .profile = rules.profile,
         .coinbase = @truncate(mark.context.environment.coinbase),

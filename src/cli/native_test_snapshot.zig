@@ -196,13 +196,18 @@ pub fn finish(saved: *State, rules: evm.profile.Rules) !void {
 
 /// Keep only changed accounts, fields and slots in the enclosing EVM journal.
 /// The saved snapshot remains reusable and owns its original state.
-pub fn restore(tx: *evm.Transaction, saved: *const State) !void {
+pub fn restore(tx: *evm.Transaction, saved: *const State, callers: []const u160) !void {
     const a = tx.allocator;
     var metadata = saved.*;
     metadata.world.accounts = Accounts.init(a);
     if (metadata.active) |*active| active.scope = tx.test_scope;
     var replacement = try metadata.clone(a);
     defer replacement.deinit();
+    // A setup snapshot or an isolated child's snapshot can lack the active
+    // callers. They remain loaded regardless of their saved warmth.
+    if (replacement.active) |*active| {
+        for (callers) |address| try active.test_loaded_addresses.put(address, {});
+    }
 
     const patch = try a.create(Patch);
     patch.* = .{ .world = tx.world, .accounts = Accounts.init(a) };
@@ -266,6 +271,37 @@ test "inheriting a snapshot finalizes its own accounts under the captured fork r
     }
 }
 
+test "an inherited snapshot keeps only the running recipient loaded and preserves saved warmth" {
+    const a = std.testing.allocator;
+    const setup = 0x100;
+    var saved: State = .{ .world = .init(a), .active = .init(a) };
+    defer saved.deinit();
+    try saved.active.?.test_loaded_addresses.put(setup, {});
+    try saved.active.?.warm_addresses.put(setup, {});
+    try finish(&saved, .{ .fork = .cancun });
+
+    var world = evm.World.init(a);
+    defer world.deinit();
+    for ([_]u160{ 0x200, 0x300 }) |recipient| {
+        var tx = try evm.Transaction.init(&world, .{
+            .sender = 1,
+            .recipient = recipient,
+            .warmth = .test_harness,
+        });
+        defer tx.deinit();
+        const mark = try tx.checkpoint();
+        try restore(&tx, &saved, &.{recipient});
+        try std.testing.expectEqual(1, tx.test_loaded_addresses.count());
+        try std.testing.expect(tx.test_loaded_addresses.contains(recipient));
+        try std.testing.expect(!tx.isWarmAccount(recipient));
+        try std.testing.expect(tx.isWarmAccount(setup));
+        try std.testing.expectEqual(0, saved.active.?.test_loaded_addresses.count());
+        try tx.revertCheckpoint(mark);
+        try std.testing.expect(tx.isWarmAccount(recipient));
+        try std.testing.expect(!tx.isWarmAccount(setup));
+    }
+}
+
 test "unwinding a fork snapshot discards reads hydrated on that fork" {
     const Source = struct {
         fn account(ctx: *anyopaque, a: A, _: u160) anyerror!?evm.state.RemoteAccount {
@@ -297,7 +333,7 @@ test "unwinding a fork snapshot discards reads hydrated on that fork" {
     var tx = try evm.Transaction.init(&live, .{ .sender = 1, .recipient = 1 });
     defer tx.deinit();
     const mark = try tx.checkpoint();
-    try restore(&tx, &saved);
+    try restore(&tx, &saved, &.{1});
     try std.testing.expectEqual(22, live.getStorage(1, 67));
     try std.testing.expectEqual(22, live.getBalance(9));
     try tx.revertCheckpoint(mark);
@@ -323,7 +359,7 @@ fn restoreWithAllocator(a: A) !void {
     var tx = try evm.Transaction.init(&live, .{ .sender = 1, .recipient = 1 });
     defer tx.deinit();
     const mark = try tx.checkpoint();
-    restore(&tx, &saved) catch |err| {
+    restore(&tx, &saved, &.{1}) catch |err| {
         try tx.revertCheckpoint(mark);
         try std.testing.expectEqualStrings("old", live.getCode(1));
         try std.testing.expectEqual(10, live.getBalance(2));
@@ -346,7 +382,7 @@ test "snapshot restore retains the call refund and an enclosing revert unwinds i
     defer saved.deinit();
     const mark = try tx.checkpoint();
     try tx.addRefund(4800);
-    try restore(&tx, &saved);
+    try restore(&tx, &saved, &.{2});
     try std.testing.expectEqual(4800, tx.refund);
     try tx.revertCheckpoint(mark);
     try std.testing.expectEqual(0, tx.refund);
