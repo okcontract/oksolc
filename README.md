@@ -307,6 +307,11 @@ value of `block.gaslimit`. The runner accepts integers and quoted decimal
 values from 1 through 9223372036854775807. `"max"` selects that upper
 bound. `--gas-limit` overrides the profile setting.
 
+The profile's `skip` list filters test sources, including explicitly named
+files, before compilation. For example, `skip = ["test/slow/**", "Legacy"]`
+excludes the slow directory and files with `Legacy` in their name. A test
+can still import a skipped file as a dependency.
+
 The runner checks the global assertion flag set by `forge-std`'s `fail()`
 even when the test returns normally. For older suites that only expose a
 `failed()` getter, set `legacy_assertions = true` in the active profile or

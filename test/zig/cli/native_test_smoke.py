@@ -1226,6 +1226,49 @@ contract GasTest {
         assert result.returncode == 1 and 'InvalidGasLimit' in result.stderr, result
 
 
+def check_skip(compiler, project, env):
+    write_project(project, '''
+import {Value} from "./Skipped.t.sol";
+contract Included {
+    function testImport() external pure { require(Value.number() == 42); }
+}''')
+    (project / '.git').mkdir()
+    tests = project / 'test'
+    (tests / 'Skipped.t.sol').write_text('''
+library Value { function number() internal pure returns (uint256) { return 42; } }
+contract Excluded { function testExcluded() public pure { revert(); } }
+''')
+    nested = tests / 'nested'
+    nested.mkdir()
+    (nested / 'Broken.t.sol').write_text('contract Broken { function invalid( }')
+    (nested / 'LegacyCase.sol').write_text('contract Legacy { function testLegacy() external pure { revert(); } }')
+    config = project / 'foundry.toml'
+    config.write_text('''[profile.default]
+skip = ["./test/Skipped.t.sol", "**/Broken.t.sol", "Legacy"]
+[profile.ci]
+skip = ["test/nested/**"]
+''')
+    expected = {'testImport()': 'passed'}
+    expect_outcomes(run(compiler, project, env, '--test-jobs', '2', '--overlap'), expected)
+    expect_outcomes(run(compiler, project, env, 'Case.t.sol', 'Skipped.t.sol', 'nested/Broken.t.sol',
+                        cwd=tests), expected)
+    expect_outcomes(run(compiler, project, dict(env, FOUNDRY_PROFILE='ci')),
+                    {**expected, 'testExcluded()': 'failed'})
+    # Applying a new skip list during replay must retain the missing ID.
+    retry = run(compiler, project, env, '--rerun-failed')
+    report = json.loads(retry.stdout)
+    assert retry.returncode == 1 and not report['tests'] and len(report['unresolved']) == 1, retry
+    assert report['unresolved'][0]['signature'] == 'testExcluded()', report
+    config.write_text('skip = ["test/**"]\n')
+    empty = run(compiler, project, env)
+    report = json.loads(empty.stdout)
+    assert not report['compile_errors'] and not report['tests'], empty
+    for invalid in ('"file"', '[true]', '["[unclosed"]'):
+        config.write_text(f'skip = {invalid}\n')
+        bad = run(compiler, project, env)
+        assert bad.returncode == 1 and 'InvalidFoundryTestConfig' in bad.stderr, bad
+
+
 def check_remappings(compiler, project, env):
     write_project(project, '''
 import "pkg/Value.sol";
@@ -1817,6 +1860,7 @@ def main():
         check_inline_fuzz(compiler, root / 'inline-fuzz', env)
         check_inline_invariants(compiler, root / 'inline-invariants', env)
         check_gas_limit(compiler, root / 'gas', env)
+        check_skip(compiler, root / 'skip', env)
         check_remappings(compiler, root / 'remappings', env)
         check_inline_profile(compiler, root / 'profiles', env)
         check_optimizer_report(compiler, root / 'optimizer', env)

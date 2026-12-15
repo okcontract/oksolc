@@ -4,6 +4,7 @@
 const std = @import("std");
 const toml = @import("toml");
 const Input = @import("input.zig");
+const Skip = @import("native_test_skip.zig");
 const MetadataHash = Input.MetadataHash;
 const ImportRemapper = @import("solidity").libsolidity.@"interface/import_remapper";
 const SolcVersion = @import("solidity").SolcVersion;
@@ -15,6 +16,7 @@ pub const Settings = struct {
     pub const Endpoints = std.StringHashMapUnmanaged([]const u8);
     rpc_endpoints: Endpoints = .empty,
     test_dir: ?[]const u8 = null,
+    skip: []const Skip.Pattern = &.{},
     remappings: []const []const u8 = &.{},
     ignored_warnings_from: []const []const u8 = &.{},
     metadata_hash: ?MetadataHash = null,
@@ -68,6 +70,7 @@ pub const Settings = struct {
         return .{
             .rpc_endpoints = endpoints,
             .test_dir = if (try entry.string("test")) |dir| try allocator.dupe(u8, dir) else null,
+            .skip = try entry.skipPatterns(allocator),
             .remappings = try entry.remappings(allocator),
             .ignored_warnings_from = try entry.paths(allocator, "ignored_warnings_from", project_root),
             .metadata_hash = if (try entry.string("bytecode_hash")) |hash| try parseMetadataHash(hash) else null,
@@ -257,6 +260,17 @@ const Entries = struct {
     fn string(self: Entries, name: []const u8) !?[]const u8 {
         const value = self.get(name) orelse return null;
         return if (value == .string) value.string else error.InvalidFoundryTestConfig;
+    }
+
+    fn skipPatterns(self: Entries, arena: std.mem.Allocator) ![]const Skip.Pattern {
+        const value = self.get("skip") orelse return &.{};
+        if (value != .array) return error.InvalidFoundryTestConfig;
+        const result = try arena.alloc(Skip.Pattern, value.array.items.len);
+        for (value.array.items, result) |item, *pattern| {
+            if (item != .string) return error.InvalidFoundryTestConfig;
+            pattern.* = try Skip.Pattern.parse(arena, try arena.dupe(u8, item.string));
+        }
+        return result;
     }
 
     fn remappings(self: Entries, arena: std.mem.Allocator) ![]const []const u8 {

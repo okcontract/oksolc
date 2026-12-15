@@ -780,7 +780,9 @@ fn nativeTestCommand(
         if (previous != null) return runner.run(init, &.{}, run_options);
         return try terminal.fail(init.io, "No Solidity test sources found", .{});
     }
-    var sources = try CompileInput.loadSourcesAt(init.gpa, init.io, paths, project.project_root);
+    const included = try @import("native_test_skip.zig").filter(scratch, foundry.skip, project.project_root, record.cwd, paths);
+    if (included.len == 0) return runner.run(init, &.{}, run_options);
+    var sources = try CompileInput.loadSourcesAt(init.gpa, init.io, included, project.project_root);
     defer sources.deinit();
     var filtered_sources: std.array_hash_map.String(void) = .empty;
     defer filtered_sources.deinit(scratch);
