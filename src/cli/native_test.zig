@@ -1139,7 +1139,7 @@ fn runFuzz(
         host.reset();
         const result = invoke(executor, host, baseline, options.runtime, sender, destination, data, .discard);
         const execution = result catch |err| {
-            if (err == error.AssumptionRejected) {
+            if (err == error.AssumptionRejected and host.assertion_failure == null) {
                 stats.rejects += 1;
                 consecutive_rejects += 1;
                 if (stats.rejects <= options.fuzz.max_rejects) continue;
@@ -1259,7 +1259,7 @@ fn runInvariant(
                 defer probe.end();
                 host.reset();
                 const execution = invoke(executor, host, &world, options.runtime, call.sender, call.target, call.data, .save) catch |err| {
-                    if (err == error.AssumptionRejected) {
+                    if (err == error.AssumptionRejected and host.assertion_failure == null) {
                         stats.rejects += 1;
                         sequence_allocator.free(call.data);
                         if (stats.rejects <= options.fuzz.max_rejects) continue;
@@ -1274,10 +1274,19 @@ fn runInvariant(
                 stats.calls += 1;
                 try sequence.append(host.allocator, call);
                 depth += 1;
-                if (execution.status != .success) stats.reverts += 1;
-                if (host.assertion_failed or execution.status == .success or options.invariant.fail_on_revert) {
+                // Root reverts bypass afterCall. Resolve an outstanding
+                // expectation before treating a handler revert as ordinary.
+                const reverted = execution.status != .success;
+                if (reverted and !options.invariant.fail_on_revert and
+                    host.assertion_failure == null and host.expected_revert == null)
+                {
+                    stats.reverts += 1;
+                } else {
                     const checked = try observation(results, host, execution, .call);
-                    if (checked.status != .passed) return invariantFailure(results, checked, stats, sequence.items);
+                    if (checked.status != .passed) {
+                        if (reverted) stats.reverts += 1;
+                        return invariantFailure(results, checked, stats, sequence.items);
+                    }
                 }
             }
             {
@@ -1475,8 +1484,18 @@ fn evaluate(allocator: std.mem.Allocator, host: *Host, executed: anyerror!evm.Re
         hostFailure(allocator, host, err, phase);
 }
 
+fn assertionFailure(allocator: std.mem.Allocator, host: *const Host, phase: Phase, gas_used: ?u64) !Outcome {
+    const message = switch (host.assertion_failure.?) {
+        .marker => @errorName(error.TestAssertionFailed),
+        .revert_expectation => |reason| try allocator.dupe(u8, reason),
+    };
+    return .{ .status = .failed, .phase = phase, .gas_used = gas_used, .detail = .{ .message = message } };
+}
+
 fn hostFailure(allocator: std.mem.Allocator, host: *Host, err: anyerror, phase: Phase) !Outcome {
     if (err == error.OutOfMemory or err == error.TestCompilationFailed) return err;
+    if (host.assertion_failure != null and (err == error.TestSkipped or err == error.AssumptionRejected))
+        return assertionFailure(allocator, host, phase, null);
     if (err == error.TestSkipped) return .{
         .status = .skipped,
         .phase = phase,
@@ -1514,13 +1533,8 @@ fn hostFailure(allocator: std.mem.Allocator, host: *Host, err: anyerror, phase: 
 }
 
 fn observation(allocator: std.mem.Allocator, host: *Host, result: evm.Result, phase: Phase) !Outcome {
-    // Restoring a snapshot can latch a failure before a later expected revert.
-    if (host.assertion_failed) return .{
-        .status = .failed,
-        .phase = phase,
-        .gas_used = result.gas_used,
-        .detail = .{ .message = @errorName(error.TestAssertionFailed) },
-    };
+    // A later expected revert cannot satisfy an earlier failed assertion.
+    if (host.assertion_failure != null) return assertionFailure(allocator, host, phase, result.gas_used);
     if (result.status == .success) {
         if (host.expected_revert != null) return hostFailure(allocator, host, error.ExpectedRevertNotObserved, phase);
         if (!host.expected_calls.satisfied()) return hostFailure(allocator, host, error.ExpectedCallNotObserved, phase);

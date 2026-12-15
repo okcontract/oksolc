@@ -31,6 +31,11 @@ contract IsolationCounter {
         this.write(3);
         (, temporary) = this.write(4);
     }
+
+    function writeThenRevert() external {
+        stored = 7;
+        revert();
+    }
 }
 
 contract NativeIsolationTest {
@@ -48,15 +53,12 @@ contract NativeIsolationTest {
         require(mode == 0 && sender == tx.origin && origin == tx.origin);
     }
 
-    function testCatchFailedRevertExpectation() public {
+    function testMatchedRevertSkipsCatch() public {
         IsolationCounter counter = new IsolationCounter();
         vm.expectRevert();
-        try counter.write(7) { revert("missing expectation failure"); }
-        catch (bytes memory reason) {
-            require(bytes4(reason) == bytes4(keccak256("CheatcodeError(string)")));
-        }
+        try counter.writeThenRevert() {} catch { revert("matched revert reached catch"); }
         (uint256 prior,) = counter.write(0);
-        require(prior == 7);
+        require(prior == 0);
     }
 
     function testIsolatedCalls() public {

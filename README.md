@@ -307,6 +307,11 @@ even when the test returns normally. For older suites that only expose a
 `failed()` getter, set `legacy_assertions = true` in the active profile or
 use `FOUNDRY_LEGACY_ASSERTIONS=true`.
 
+A failed `vm.expectRevert` or `vm.expectPartialRevert` check fails the test
+even if Solidity catches the resulting `CheatcodeError` or discards a
+low-level call or creation result. Forge 1.10.1 can report these tests as
+passed.
+
 Changes made by `vm.deal`, `vm.setNonce`, and `vm.setNonceUnsafe` survive a
 caught call revert. So do transfers, storage writes, and deployments from
 successful `vm.executeTransaction` calls. The enclosing call's own changes

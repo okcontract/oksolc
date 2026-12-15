@@ -45,7 +45,10 @@ pub const Host = struct {
     log_io: ?std.Io = null,
     allow_internal_expect_revert: bool = false,
     legacy_assertions: bool = false,
-    assertion_failed: bool = false,
+    assertion_failure: ?union(enum) {
+        marker,
+        revert_expectation: []const u8,
+    } = null,
     services: ?*@import("native_test_services.zig").Services = null,
     resource_lease: ?*const @import("native_test_services.zig").WorkerLease = null,
     last_selector: ?u32 = null,
@@ -170,7 +173,10 @@ pub const Host = struct {
 
     pub fn reset(self: *Host) void {
         self.last_selector = null;
-        self.assertion_failed = false;
+        if (self.assertion_failure) |failure| {
+            if (failure == .revert_expectation) self.allocator.free(failure.revert_expectation);
+        }
+        self.assertion_failure = null;
         if (self.skip_reason) |reason| self.allocator.free(reason);
         self.skip_reason = null;
         self.clearRevert();
@@ -212,7 +218,8 @@ pub const Host = struct {
     // forge-std's fail() can return normally. Read the final storage value
     // while the trial is live, including just before a snapshot replaces it.
     pub fn captureFailure(self: *Host, world: *evm.World) void {
-        self.assertion_failed = self.assertion_failed or world.getStorage(cheatcodes, failure_slot) != 0;
+        if (self.assertion_failure == null and world.getStorage(cheatcodes, failure_slot) != 0)
+            self.assertion_failure = .marker;
     }
 
     // A legacy failed() getter may read the flag with vm.load. Keep this
@@ -226,7 +233,7 @@ pub const Host = struct {
     }
 
     pub fn checkLegacyAssertions(self: *Host, tx: *evm.Transaction, config: evm.Config, caller: u160, gas_limit: u64) !void {
-        if (self.assertion_failed or !self.legacy_assertions) return;
+        if (self.assertion_failure != null or !self.legacy_assertions) return;
         var probe = evm.Executor.initWithTestHost(self.allocator, config, .{
             .addresses = &.{cheatcodes},
             .environment = &self.fixture.environment,
@@ -243,8 +250,9 @@ pub const Host = struct {
         });
         try tx.revertCheckpoint(mark);
         const checked = try result;
-        self.assertion_failed = checked.status == .success and checked.output.len >= 32 and
-            std.mem.readInt(u256, checked.output[0..32], .big) == 1;
+        if (checked.status == .success and checked.output.len >= 32 and
+            std.mem.readInt(u256, checked.output[0..32], .big) == 1)
+            self.assertion_failure = .marker;
     }
 
     fn dispatch(
@@ -752,21 +760,27 @@ pub const Host = struct {
         const internal = completion.depth + 1 == expected.depth;
         if (!internal and expected.depth != completion.depth) return completion.status;
         defer self.clearRevert();
-        if ((internal and !self.allow_internal_expect_revert) or completion.status == .success) {
-            try writeCheatcodeError(allocator, output, "next call did not revert as expected");
-            return .revert;
-        }
+        if ((internal and !self.allow_internal_expect_revert) or completion.status == .success)
+            return self.failRevertExpectation(allocator, output, "next call did not revert as expected");
         if (!revertMatches(expected, output.items)) {
             const message = try allocator.print("Error != expected error: 0x{x} != 0x{x}", .{ output.items, expected.data.? });
             defer allocator.free(message);
-            try writeCheatcodeError(allocator, output, message);
-            return .revert;
+            return self.failRevertExpectation(allocator, output, message);
         }
         // Forge gives the caller successful dummy return data after matching
         // an expected revert. The failed child's state is already rolled back.
         output.clearRetainingCapacity();
         if (!completion.creation) try output.appendNTimes(allocator, 0, 8192);
         return .success;
+    }
+
+    fn failRevertExpectation(self: *Host, allocator: std.mem.Allocator, output: *std.ArrayList(u8), message: []const u8) !evm.Status {
+        // Solidity can catch the error or ignore the CALL/CREATE result. Keep
+        // the first failed check outside the EVM journal until the trial ends.
+        if (self.assertion_failure == null)
+            self.assertion_failure = .{ .revert_expectation = try self.allocator.dupe(u8, message) };
+        try writeCheatcodeError(allocator, output, message);
+        return .revert;
     }
 
     pub fn consumeInternalRevert(self: *Host, output: []const u8) !bool {

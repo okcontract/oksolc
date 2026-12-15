@@ -307,6 +307,113 @@ contract IgnoredRevertInvariant {
     expect_outcomes(run(compiler, project, env, '--match-test', 'testClearedFlag'), {'testClearedFlag()': 'passed'})
 
 
+def check_revert_expectations(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function expectRevert() external;
+    function expectRevert(bytes calldata) external;
+    function expectPartialRevert(bytes4) external;
+    function assume(bool) external;
+    function skip(bool) external;
+}
+Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+contract ExpectationTest {
+    uint256 stored;
+    function write() external { stored = 7; }
+    function bad() external pure { revert("actual"); }
+    function mismatch() internal {
+        vm.expectRevert();
+        try this.write() { revert("missing failure"); } catch (bytes memory reason) {
+            require(bytes4(reason) == bytes4(keccak256("CheatcodeError(string)")));
+        }
+        require(stored == 7);
+    }
+    function testCaughtSuccess() external {
+        mismatch();
+        (bool logged,) = address(0x000000000000000000636F6e736F6c652e6c6f67).staticcall(
+            abi.encodeWithSignature("log(string)", "caught expectation error"));
+        require(logged);
+    }
+    function testCaughtWrongReason() external {
+        vm.expectRevert(bytes("expected"));
+        try this.bad() {} catch {}
+    }
+    function testCaughtWrongSelector() external {
+        vm.expectPartialRevert(0x12345678);
+        try this.bad() {} catch {}
+    }
+    function testIgnoredCall() external {
+        vm.expectRevert();
+        (bool success,) = address(this).call(abi.encodeCall(this.write, ()));
+        require(!success);
+    }
+    function testLaterExpectedRevert() external { mismatch(); vm.expectRevert(); revert(); }
+    function testLaterSkip() external { mismatch(); vm.skip(true); }
+    function testLaterAssumption(uint256) external { mismatch(); vm.assume(false); }
+    function testMatched() external { vm.expectRevert(bytes("actual")); this.bad(); }
+    function testOrdinaryCatch() external { try this.bad() {} catch {} }
+}
+contract Handler {
+    function act() external {
+        vm.expectRevert();
+        (bool success,) = address(0xbeef).call("");
+        require(!success);
+        revert();
+    }
+}
+contract InvariantTest {
+    function setUp() external { new Handler(); }
+    function invariant_mismatch() external pure {}
+}
+contract InternalHandler {
+    bool immutable matches;
+    constructor(bool ok) { matches = ok; }
+    function act() external {
+        vm.expectRevert(matches ? bytes("actual") : bytes("expected"));
+        revert("actual");
+    }
+}
+contract WrongReasonInvariant {
+    function setUp() external { new InternalHandler(false); }
+    function invariant_internalMismatch() external pure {}
+}
+contract RightReasonInvariant {
+    function setUp() external { new InternalHandler(true); }
+    function invariant_internalMatch() external pure {}
+}
+''')
+    args = ('--fuzz-runs', '2', '--fuzz-max-rejects', '2', '--invariant-runs', '1',
+            '--invariant-depth', '1', '--allow-internal-expect-revert', '--show-logs')
+    for mode in ('--isolate', '--no-isolate'):
+        result = run(compiler, project, env, *args, mode)
+        rows = expect_outcomes(result, {
+            'testCaughtSuccess()': 'failed', 'testCaughtWrongReason()': 'failed',
+            'testCaughtWrongSelector()': 'failed', 'testIgnoredCall()': 'failed',
+            'testLaterExpectedRevert()': 'failed', 'testLaterSkip()': 'failed',
+            'testLaterAssumption(uint256)': 'failed', 'invariant_mismatch()': 'failed',
+            'invariant_internalMismatch()': 'failed', 'invariant_internalMatch()': 'passed',
+            'testMatched()': 'passed', 'testOrdinaryCatch()': 'passed',
+        })
+        assert 'console caught expectation error' in result.stderr, result
+        for name, row in rows.items():
+            if name in ('testCaughtWrongReason()', 'testCaughtWrongSelector()'):
+                assert row['detail'].startswith('Error != expected error: 0x08c379a0'), row
+            elif name == 'invariant_internalMismatch()':
+                assert row['detail'] == 'RevertReasonMismatch', row
+            elif row['status'] == 'failed':
+                assert row['detail'] == 'next call did not revert as expected', row
+        fuzz = rows['testLaterAssumption(uint256)']['fuzz']
+        assert fuzz['rejects'] == 0 and fuzz['counterexample'].startswith('0x'), fuzz
+        for name in ('invariant_mismatch()', 'invariant_internalMismatch()'):
+            invariant = rows[name]['invariant']
+            assert invariant['reverts'] == 1 and len(invariant['counterexample']) == 1, invariant
+        assert rows['invariant_internalMatch()']['invariant']['reverts'] == 0, rows
+        expect_outcomes(run(compiler, project, env, *args, mode, '--invariant-fail-on-revert',
+                            '--match-test', 'invariant_internal'), {
+            'invariant_internalMismatch()': 'failed', 'invariant_internalMatch()': 'passed',
+        })
+
+
 def check_persistent_writes(compiler, project, env):
     write_project(project, '''
 interface Vm {
@@ -1476,6 +1583,7 @@ def main():
         config_home.mkdir(parents=True, exist_ok=True)
         (config_home / 'config.toml').write_text('cache = true\n')
         check_assertion_flags(compiler, root / 'assertions', env)
+        check_revert_expectations(compiler, root / 'revert-expectations', env)
         check_persistent_writes(compiler, root / 'writes', env)
         check_signed_transactions(compiler, root / 'transactions', env)
         check_events(compiler, root / 'events', env)
