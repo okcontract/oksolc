@@ -356,6 +356,11 @@ Use `--base-path PATH` to select another project or pass a specific source
 file. See `oksolc test --help` for campaign limits, seeds, filters, and worker
 settings.
 
+Use `/// forge-config: default.fuzz.runs = 32` on a contract or test to
+override its fuzz count. Method settings override contract settings within
+each profile. The active profile takes precedence over `default`. Inline
+counts override positive command-line and project limits.
+
 Setting `--fuzz-runs`, `--invariant-runs`, or `--invariant-depth` to zero
 marks the corresponding selected tests as `unsupported` and returns exit
 code 1. Use `--match-contract` or `--match-test` to run a subset instead.

@@ -115,24 +115,68 @@ pub const Settings = struct {
     }
 };
 
-pub fn inlineBool(notice: []const u8, profile: []const u8, comptime name: []const u8) ?bool {
-    var directives = std.mem.splitSequence(u8, notice, "forge-config:");
-    _ = directives.next();
-    var selected: ?bool = null;
-    var fallback: ?bool = null;
-    while (directives.next()) |directive| {
-        var tokens = std.mem.tokenizeAny(u8, directive, " \t\r\n=");
-        const key = tokens.next() orelse continue;
-        const configured_profile = std.mem.cutSuffix(u8, key, "." ++ name) orelse continue;
-        const value = tokens.next() orelse continue;
-        const enabled = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else continue;
-        if (std.mem.eql(u8, configured_profile, profile)) {
-            selected = enabled;
-        } else if (std.mem.eql(u8, configured_profile, "default")) {
-            fallback = enabled;
+/// Forge merges method settings into each contract profile, then overlays
+/// the active profile on the default profile, independently for each key.
+pub const Inline = struct {
+    profile: []const u8,
+    contract: []const u8,
+    method: []const u8 = "",
+
+    fn value(self: Inline, comptime name: []const u8) ?[]const u8 {
+        var selected: ?[]const u8 = null;
+        var fallback: ?[]const u8 = null;
+        for ([_][]const u8{ self.contract, self.method }) |notice| {
+            var directives = std.mem.splitSequence(u8, notice, "forge-config:");
+            _ = directives.next();
+            while (directives.next()) |directive| {
+                const text = std.mem.trimStart(u8, directive, " \t\r\n");
+                const key = std.mem.sliceTo(text, '=');
+                const configured_profile = std.mem.cutSuffix(u8, std.mem.trimEnd(u8, key, " \t"), "." ++ name) orelse continue;
+                const raw = if (key.len == text.len) "" else std.mem.trimStart(u8, text[key.len + 1 ..], " \t");
+                const token = raw[0 .. std.mem.findAny(u8, raw, " \t\r\n#") orelse raw.len];
+                if (std.mem.eql(u8, configured_profile, self.profile)) {
+                    selected = token;
+                } else if (std.mem.eql(u8, configured_profile, "default")) {
+                    fallback = token;
+                }
+            }
         }
+        return selected orelse fallback;
     }
-    return selected orelse fallback;
+
+    pub fn count(self: Inline, comptime name: []const u8, base: u32) !u32 {
+        // A zero campaign limit explicitly disables these tests in oksolc.
+        if (base == 0) return 0;
+        const text = self.value(name) orelse return base;
+        return std.fmt.parseInt(u32, text, 0) catch return error.InvalidInlineCount;
+    }
+};
+
+pub fn inlineBool(notice: []const u8, profile: []const u8, comptime name: []const u8) ?bool {
+    const config: Inline = .{ .contract = notice, .profile = profile };
+    const text = config.value(name) orelse return null;
+    if (std.mem.eql(u8, text, "true")) return true;
+    if (std.mem.eql(u8, text, "false")) return false;
+    return null;
+}
+
+test "inline fuzz counts merge profiles by key and reject invalid integers" {
+    var config: Inline = .{
+        .profile = "ci",
+        .contract = "forge-config: ci.fuzz.runs = 1_000 forge-config: default.fuzz.runs=5",
+        .method = "forge-config: default.fuzz.runs=2",
+    };
+    try std.testing.expectEqual(1000, try config.count("fuzz.runs", 7));
+    config.profile = "other";
+    try std.testing.expectEqual(2, try config.count("fuzz.runs", 7));
+    config.method = "forge-config: other.fuzz.runs = 0x10 # hex";
+    try std.testing.expectEqual(16, try config.count("fuzz.runs", 7));
+    try std.testing.expectEqual(0, try config.count("fuzz.runs", 0));
+    for ([_][]const u8{ "-1", "4294967296", "true", "", "1.5" }) |invalid| {
+        var text: [96]u8 = undefined;
+        config.method = try std.fmt.bufPrint(&text, "forge-config: other.fuzz.runs = {s}", .{invalid});
+        try std.testing.expectError(error.InvalidInlineCount, config.count("fuzz.runs", 7));
+    }
 }
 
 pub fn parseMetadataHash(value: []const u8) !MetadataHash {

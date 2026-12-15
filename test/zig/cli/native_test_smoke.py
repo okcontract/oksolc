@@ -1102,6 +1102,47 @@ contract Limits {
                         '--invariant-runs', '0'), {'testUnit()': 'passed'})
 
 
+def check_inline_fuzz(compiler, project, env):
+    write_project(project, '''
+/// forge-config: default.fuzz.runs = 4
+/// forge-config: ci.fuzz.runs = 5
+contract Inline {
+    function testContract(uint256) external pure {}
+    /// forge-config: default.fuzz.runs = 2
+    function testMethod(uint256) external pure {}
+    /// forge-config: ci.fuzz.runs=1
+    function testCi(uint256) external pure {}
+}
+contract Other {
+    function testPlain(uint256) external pure {}
+    /// forge-config: default.fuzz.runs = 3
+    function testFallback(uint256) external pure {}
+}
+''')
+    (project / 'foundry.toml').write_text('[profile.default.fuzz]\nruns = 7\n[profile.ci.fuzz]\nruns = 8\n')
+    names = ['testContract', 'testMethod', 'testCi', 'testPlain', 'testFallback']
+    expected = {name + '(uint256)': 'passed' for name in names}
+    for profile, flags, counts in [
+        ('default', [], [4, 2, 4, 7, 3]),
+        ('ci', ['--test-jobs', '2', '--overlap'], [5, 5, 1, 8, 3]),
+        ('ci', ['--fuzz-runs', '9'], [5, 5, 1, 9, 3]),
+    ]:
+        rows = expect_outcomes(run(compiler, project, dict(env, FOUNDRY_PROFILE=profile), *flags), expected)
+        assert [rows[k]['fuzz']['runs'] for k in expected] == counts, rows
+    expect_outcomes(run(compiler, project, env, '--fuzz-runs', '0'), dict.fromkeys(expected, 'unsupported'))
+    (project / 'test' / 'Invalid.t.sol').write_text('''
+contract Invalid {
+    /// forge-config: default.fuzz.runs = 4294967296
+    function testInvalid(uint256) external pure {}
+    /// forge-config: default.fuzz.runs = 0
+    function testDisabled(uint256) external pure {}
+}''')
+    rows = expect_outcomes(run(compiler, project, env, '--match-contract', 'Invalid'), {
+        'testInvalid(uint256)': 'failed', 'testDisabled(uint256)': 'unsupported',
+    })
+    assert 'fuzz.runs' in rows['testInvalid(uint256)']['detail'], rows
+
+
 def check_gas_limit(compiler, project, env):
     write_project(project, '''
 contract GasTest {
@@ -1704,6 +1745,7 @@ def main():
         check_deployment_warnings(compiler, root / 'deployment-warnings', env)
         check_warning_output(compiler, root / 'warning-output', env)
         check_zero_limits(compiler, root / 'limits', env)
+        check_inline_fuzz(compiler, root / 'inline-fuzz', env)
         check_gas_limit(compiler, root / 'gas', env)
         check_remappings(compiler, root / 'remappings', env)
         check_inline_profile(compiler, root / 'profiles', env)

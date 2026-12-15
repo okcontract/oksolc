@@ -1015,7 +1015,7 @@ fn runSuites(
 fn runSuite(
     init: std.process.Init,
     results: std.mem.Allocator,
-    options: Options,
+    defaults: Options,
     executor: *evm.Executor,
     host: *Host,
     catalog: artifacts.Catalog,
@@ -1027,22 +1027,33 @@ fn runSuite(
     const selectors = &artifact.evm.methodIdentifiers.map;
     const initial_context = host.checkpoint();
     defer host.restore(initial_context);
-    const allow_internal_revert = test_config.inlineBool(artifact.userdoc.notice, options.foundry_profile, "allow_internal_expect_revert") orelse options.allow_internal_expect_revert;
-    const isolate = test_config.inlineBool(artifact.userdoc.notice, options.foundry_profile, "isolate") orelse options.isolate;
+    const allow_internal_revert = test_config.inlineBool(artifact.userdoc.notice, defaults.foundry_profile, "allow_internal_expect_revert") orelse defaults.allow_internal_expect_revert;
+    const isolate = test_config.inlineBool(artifact.userdoc.notice, defaults.foundry_profile, "isolate") orelse defaults.isolate;
     executor.test_host.?.isolate = isolate;
     host.allow_internal_expect_revert = allow_internal_revert;
-    host.legacy_assertions = options.legacy_assertions and selectors.contains("failed()");
-    host.random = .init(abi.streamSeed(options.fuzz.seed, source, name, "setUp()"));
+    host.legacy_assertions = defaults.legacy_assertions and selectors.contains("failed()");
+    host.random = .init(abi.streamSeed(defaults.fuzz.seed, source, name, "setUp()"));
     // Avoid deployment when this suite contains only filtered or unsupported tests.
     var baseline: TestWorld = .{ .state = evm.World.init(init.gpa) };
     defer baseline.deinit();
     var prepared: ?Prepared = null;
     for (selectors.keys()[task.first..task.end], selectors.values()[task.first..task.end]) |signature, method| {
-        if (!selected(source, name, signature, options)) continue;
+        if (!selected(source, name, signature, defaults)) continue;
         if (host.resource_lease) |lease| try lease.check();
-        const outcome: Outcome = if (unsupported(signature, options)) |detail|
-            .{ .status = .unsupported, .detail = .{ .message = detail } }
-        else outcome: {
+        var options = defaults;
+        const notice = artifact.userdoc.methods.map.get(signature);
+        const config: test_config.Inline = .{
+            .profile = options.foundry_profile,
+            .contract = artifact.userdoc.notice,
+            .method = if (notice) |doc| doc.notice else "",
+        };
+        const outcome: Outcome = outcome: {
+            if (!abi.isInvariant(signature) and !std.mem.endsWith(u8, signature, "()")) {
+                options.fuzz.runs = config.count("fuzz.runs", defaults.fuzz.runs) catch
+                    break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline fuzz.runs" } };
+            }
+            if (unsupported(signature, options)) |detail|
+                break :outcome .{ .status = .unsupported, .detail = .{ .message = detail } };
             if (prepared == null) {
                 const start = std.Io.Clock.awake.now(init.io);
                 prepared = try prepare(results, init.gpa, options.runtime, executor, host, &baseline, artifact);
@@ -1055,7 +1066,6 @@ fn runSuite(
             const start = std.Io.Clock.awake.now(init.io);
             const selector = try abi.selectorBytes(method);
             const seed = abi.streamSeed(options.fuzz.seed, source, name, signature);
-            const notice = artifact.userdoc.methods.map.get(signature);
             host.allow_internal_expect_revert = if (notice) |doc|
                 test_config.inlineBool(doc.notice, options.foundry_profile, "allow_internal_expect_revert") orelse allow_internal_revert
             else
