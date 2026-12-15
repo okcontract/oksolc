@@ -357,9 +357,11 @@ file. See `oksolc test --help` for campaign limits, seeds, filters, and worker
 settings.
 
 Use `/// forge-config: default.fuzz.runs = 32` on a contract or test to
-override its fuzz count. Method settings override contract settings within
-each profile. The active profile takes precedence over `default`. Inline
-counts override positive command-line and project limits.
+override its fuzz count. The runner resolves `invariant.runs` and
+`invariant.depth` the same way, independently for each key. Method
+settings override contract settings within each profile. The active
+profile takes precedence over `default`. Inline counts override positive
+command-line and project limits.
 
 Setting `--fuzz-runs`, `--invariant-runs`, or `--invariant-depth` to zero
 marks the corresponding selected tests as `unsupported` and returns exit

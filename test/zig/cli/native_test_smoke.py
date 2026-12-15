@@ -1143,6 +1143,56 @@ contract Invalid {
     assert 'fuzz.runs' in rows['testInvalid(uint256)']['detail'], rows
 
 
+def check_inline_invariants(compiler, project, env):
+    write_project(project, '''
+contract Handler {
+    uint256 public count;
+    function act() external { ++count; }
+}
+/// forge-config: default.invariant.runs = 2
+/// forge-config: ci.invariant.depth = 5
+contract Counts {
+    Handler handler;
+    function setUp() external { handler = new Handler(); }
+    function invariant_contract() external view { require(handler.count() <= 5); }
+    /// forge-config: default.invariant.depth = 3
+    /// forge-config: ci.invariant.runs = 1
+    function invariant_method() external view { require(handler.count() <= 5); }
+    /// forge-config: default.invariant.runs = 3
+    /// forge-config: default.invariant.depth = 2
+    /// forge-config: ci.invariant.depth = 1
+    function invariant_both() external view { require(handler.count() <= 2); }
+}
+''')
+    (project / 'foundry.toml').write_text(
+        '[profile.default.invariant]\nruns = 7\ndepth = 4\n[profile.ci.invariant]\nruns = 8\n')
+    expected = {f'invariant_{name}()': 'passed' for name in ('contract', 'method', 'both')}
+    for profile, flags, counts in [
+        ('default', ['--test-jobs', '1'], [(2, 8), (2, 6), (3, 6)]),
+        ('ci', ['--test-jobs', '3', '--overlap'], [(2, 10), (1, 5), (3, 3)]),
+        ('default', ['--invariant-runs', '9', '--invariant-depth', '1'], [(2, 2), (2, 6), (3, 6)]),
+    ]:
+        rows = expect_outcomes(run(compiler, project, dict(env, FOUNDRY_PROFILE=profile), *flags), expected)
+        stats = [rows[k]['invariant'] for k in expected]
+        assert [(s['runs'], s['calls']) for s in stats] == counts, rows
+    for flag in ('--invariant-runs', '--invariant-depth'):
+        expect_outcomes(run(compiler, project, env, flag, '0'), dict.fromkeys(expected, 'unsupported'))
+    (project / 'test' / 'Invalid.t.sol').write_text('''
+contract Invalid {
+    /// forge-config: default.invariant.runs = -1
+    function invariant_runs() external pure {}
+    /// forge-config: default.invariant.depth = 4294967296
+    function invariant_depth() external pure {}
+    /// forge-config: default.invariant.depth = 0
+    function invariant_disabled() external pure {}
+}''')
+    rows = expect_outcomes(run(compiler, project, env, '--match-contract', 'Invalid'), {
+        'invariant_runs()': 'failed', 'invariant_depth()': 'failed', 'invariant_disabled()': 'unsupported',
+    })
+    for key in ('runs', 'depth'):
+        assert f'invariant.{key}' in rows[f'invariant_{key}()']['detail'], rows
+
+
 def check_gas_limit(compiler, project, env):
     write_project(project, '''
 contract GasTest {
@@ -1746,6 +1796,7 @@ def main():
         check_warning_output(compiler, root / 'warning-output', env)
         check_zero_limits(compiler, root / 'limits', env)
         check_inline_fuzz(compiler, root / 'inline-fuzz', env)
+        check_inline_invariants(compiler, root / 'inline-invariants', env)
         check_gas_limit(compiler, root / 'gas', env)
         check_remappings(compiler, root / 'remappings', env)
         check_inline_profile(compiler, root / 'profiles', env)

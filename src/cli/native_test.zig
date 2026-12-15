@@ -1048,7 +1048,12 @@ fn runSuite(
             .method = if (notice) |doc| doc.notice else "",
         };
         const outcome: Outcome = outcome: {
-            if (!abi.isInvariant(signature) and !std.mem.endsWith(u8, signature, "()")) {
+            if (abi.isInvariant(signature)) {
+                options.invariant.runs = config.count("invariant.runs", defaults.invariant.runs) catch
+                    break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline invariant.runs" } };
+                options.invariant.depth = config.count("invariant.depth", defaults.invariant.depth) catch
+                    break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline invariant.depth" } };
+            } else if (!std.mem.endsWith(u8, signature, "()")) {
                 options.fuzz.runs = config.count("fuzz.runs", defaults.fuzz.runs) catch
                     break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline fuzz.runs" } };
             }
