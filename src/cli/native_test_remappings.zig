@@ -120,7 +120,9 @@ pub const Discovery = struct {
     pub fn merge(self: *Discovery, explicit: ?[]const u8) !?[]const u8 {
         if (self.candidates.items.len == 0) return explicit;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.arena);
         var output: std.ArrayList(u8) = .empty;
+        errdefer output.deinit(self.arena);
         if (explicit) |file| {
             try output.appendSlice(self.arena, file);
             var lines = Input.RemappingLines.init(file);

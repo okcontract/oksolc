@@ -1193,6 +1193,86 @@ contract Invalid {
         assert f'invariant.{key}' in rows[f'invariant_{key}()']['detail'], rows
 
 
+def check_shared_invariants(compiler, project, env):
+    write_project(project, '''
+function mark(uint256 n) view {
+    (bool ok,) = address(uint160(uint88(bytes11("console.log")))).staticcall(
+        abi.encodeWithSignature("log(uint256)", n));
+    require(ok);
+}
+contract Handler {
+    uint256 public n;
+    function act(uint256) external { mark(7001); ++n; }
+}
+contract Shared {
+    Handler h;
+    bool dirty;
+    function setUp() external { h = new Handler(); }
+    function invariant_initial() external pure { revert("initial"); }
+    function invariant_pairA() external { dirty = true; require(h.n() < 2, "first"); }
+    function invariant_pairB() external view { require(!dirty); require(h.n() < 2, "second"); }
+    /// forge-config: split.invariant.depth = 3
+    function invariant_third() external view { require(h.n() < 3, "third"); }
+    function invariant_valid() external view { require(!dirty && h.n() <= 4); }
+    function afterInvariant() external view { mark(7002); require(h.n() == 4); }
+    function testBaseline() external view { require(!dirty && h.n() == 0); }
+}
+''')
+    (project / '.git').mkdir()
+    (project / 'foundry.toml').write_text('[profile.default.invariant]\nruns=2\ndepth=4\n[profile.split]\n')
+    opts = ('--fuzz-seed', '123')
+    failures = {f'invariant_{name}()': 'failed' for name in ('initial', 'pairA', 'pairB', 'third')}
+    expected = {**failures, 'invariant_valid()': 'passed', 'testBaseline()': 'passed'}
+    serial = run(compiler, project, env, *opts, '--show-logs')
+    rows = expect_outcomes(serial, expected)
+    assert serial.stderr.count('console 7001') == 8 and serial.stderr.count('console 7002') == 2, serial
+    assert rows['invariant_valid()']['invariant']['calls'] == 8, rows
+    traces = [rows[name]['invariant']['counterexample'] for name in failures]
+    assert [len(t) for t in traces] == [0, 2, 2, 3], rows
+    assert traces[1] == traces[2] == traces[3][:2], rows
+    for name, reason in zip(failures, ('initial', 'first', 'second', 'third')):
+        assert rows[name]['detail'] == reason, rows
+    parallel = run(compiler, project, env, *opts, '--overlap', '--test-jobs', '3')
+    assert expect_outcomes(parallel, expected) == rows, parallel
+    replay = expect_outcomes(run(compiler, project, env, '--rerun-failed'), failures)
+    assert replay == {k: rows[k] for k in failures}, replay
+    for flags in (('--match-test', 'invariant_third'), ('--rerun', 'test/Case.t.sol:Shared.invariant_third()')):
+        only = expect_outcomes(run(compiler, project, env, *opts, *flags), {'invariant_third()': 'failed'})
+        assert only['invariant_third()'] == rows['invariant_third()'], only
+
+    # Different depths split the selected suite. Filtering out that method
+    # allows the remaining two predicates to share again.
+    split = dict(env, FOUNDRY_PROFILE='split')
+    separate = run(compiler, project, split, *opts, '--show-logs')
+    expect_outcomes(separate, expected)
+    assert separate.stderr.count('console 7001') == 15, separate
+    pair = run(compiler, project, split, *opts, '--show-logs', '--match-test', 'invariant_pair')
+    expect_outcomes(pair, {k: v for k, v in failures.items() if 'pair' in k})
+    assert pair.stderr.count('console 7001') == 2, pair
+
+    (project / 'test/Case.t.sol').write_text('''
+contract Reverter { function act() external { revert("handler"); } }
+contract Policies {
+    Reverter h;
+    function setUp() public { h = new Reverter(); }
+    function invariant_early() public pure { revert("early"); }
+    function invariant_first() public pure {}
+    /// forge-config: split.invariant.fail_on_revert = true
+    function invariant_second() public pure {}
+}''')
+    strict = expect_outcomes(run(compiler, project, env, '--invariant-fail-on-revert'), {
+        'invariant_early()': 'failed', 'invariant_first()': 'failed', 'invariant_second()': 'failed',
+    })
+    assert strict['invariant_early()']['detail'] == 'early', strict
+    assert strict['invariant_first()'] == strict['invariant_second()'], strict
+    assert strict['invariant_second()']['detail'] == 'handler', strict
+    policies = expect_outcomes(run(compiler, project, split), {
+        'invariant_early()': 'failed', 'invariant_first()': 'passed', 'invariant_second()': 'failed',
+    })
+    assert policies['invariant_first()']['invariant']['reverts'] == 8, policies
+    assert policies['invariant_second()']['invariant']['reverts'] == 1, policies
+
+
 def check_gas_limit(compiler, project, env):
     write_project(project, '''
 contract GasTest {
@@ -1914,6 +1994,7 @@ def main():
         check_zero_limits(compiler, root / 'limits', env)
         check_inline_fuzz(compiler, root / 'inline-fuzz', env)
         check_inline_invariants(compiler, root / 'inline-invariants', env)
+        check_shared_invariants(compiler, root / 'shared-invariants', env)
         check_gas_limit(compiler, root / 'gas', env)
         check_skip(compiler, root / 'skip', env)
         check_remappings(compiler, root / 'remappings', env)

@@ -634,6 +634,96 @@ fn suiteNeedsCatalog(source: []const u8, name: []const u8, artifact: *const arti
     return false;
 }
 
+const MethodSettings = struct {
+    isolate: bool,
+    allow_internal_expect_revert: bool,
+    fuzz_runs: u32,
+    limits: invariant.Options,
+
+    fn suite(artifact: *const artifacts.Artifact, options: Options) MethodSettings {
+        const notice = artifact.userdoc.notice;
+        return .{
+            .isolate = test_config.inlineBool(notice, options.foundry_profile, "isolate") orelse options.isolate,
+            .allow_internal_expect_revert = test_config.inlineBool(notice, options.foundry_profile, "allow_internal_expect_revert") orelse options.allow_internal_expect_revert,
+            .fuzz_runs = options.fuzz.runs,
+            .limits = options.invariant,
+        };
+    }
+
+    fn resolve(self: MethodSettings, artifact: *const artifacts.Artifact, signature: []const u8, profile: []const u8) !MethodSettings {
+        const notice = artifact.userdoc.methods.map.get(signature);
+        const config: test_config.Inline = .{
+            .profile = profile,
+            .contract = artifact.userdoc.notice,
+            .method = if (notice) |doc| doc.notice else "",
+        };
+        var resolved = self;
+        if (abi.isInvariant(signature)) {
+            resolved.limits.runs = config.count("invariant.runs", self.limits.runs) catch return error.InvalidInvariantRuns;
+            resolved.limits.depth = config.count("invariant.depth", self.limits.depth) catch return error.InvalidInvariantDepth;
+            resolved.limits.fail_on_revert = config.boolean("invariant.fail_on_revert") orelse
+                config.boolean("invariant.fail-on-revert") orelse self.limits.fail_on_revert;
+        } else if (!std.mem.endsWith(u8, signature, "()")) {
+            resolved.fuzz_runs = config.count("fuzz.runs", self.fuzz_runs) catch return error.InvalidFuzzRuns;
+        }
+        resolved.isolate = test_config.inlineBool(config.method, profile, "isolate") orelse self.isolate;
+        resolved.allow_internal_expect_revert = test_config.inlineBool(config.method, profile, "allow_internal_expect_revert") orelse self.allow_internal_expect_revert;
+        return resolved;
+    }
+};
+
+const Predicate = struct {
+    index: usize,
+    selector: [4]u8,
+    random: std.Random.DefaultPrng,
+    outcome: Outcome = .{ .status = .passed },
+
+    fn init(index: usize, selector: [4]u8, seed: u64) Predicate {
+        return .{ .index = index, .selector = selector, .random = .init(seed ^ 0x7072656469636174) };
+    }
+};
+
+const SharedCampaign = struct {
+    predicates: []Predicate,
+    seed: u64,
+};
+
+/// Keep the original campaign seed on exact and failed-test replays. Only
+/// selected predicates execute, even when the first one is filtered out.
+fn sharedCampaign(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    name: []const u8,
+    artifact: *const artifacts.Artifact,
+    options: Options,
+) !?SharedCampaign {
+    if (options.invariant.runs == 0 or options.invariant.depth == 0) return null;
+    const methods = &artifact.evm.methodIdentifiers.map;
+    const suite = MethodSettings.suite(artifact, options);
+    var shared: ?MethodSettings = null;
+    var predicates: std.ArrayList(Predicate) = .empty;
+    defer predicates.deinit(allocator);
+    var seed: ?u64 = null;
+    for (methods.keys(), methods.values(), 0..) |signature, method, index| {
+        if (!abi.isInvariant(signature) or !std.mem.endsWith(u8, signature, "()")) continue;
+        const entry = abi.method(artifact.abi, signature) orelse continue;
+        // A maximization target has its own search objective.
+        if (entry.outputs.len == 1 and std.mem.eql(u8, entry.outputs[0].type, "int256")) continue;
+        const settings = suite.resolve(artifact, signature, options.foundry_profile) catch continue;
+        if (settings.limits.runs == 0 or settings.limits.depth == 0) continue;
+        const stream = abi.streamSeed(options.fuzz.seed, source, name, signature);
+        if (seed == null) seed = stream;
+        if (!TestSelection.matchesSignature(options.match_test, signature)) continue;
+        if (shared) |first| {
+            if (!std.meta.eql(first, settings)) return null;
+        } else shared = settings;
+        if (!CaseId.selected(options.rerun, source, name, signature)) continue;
+        try predicates.append(allocator, .init(index, try abi.selectorBytes(method), stream));
+    }
+    if (predicates.items.len == 0) return null;
+    return .{ .predicates = try predicates.toOwnedSlice(allocator), .seed = seed.? };
+}
+
 const SuiteTask = struct {
     source: []const u8,
     name: []const u8,
@@ -641,6 +731,7 @@ const SuiteTask = struct {
     first: usize,
     end: usize,
     invariant: bool = false,
+    shared: ?SharedCampaign = null,
     rows: std.ArrayList(Row) = .empty,
     timing: Timing = .{},
     failure: ?anyerror = null,
@@ -658,8 +749,21 @@ fn planSuites(allocator: std.mem.Allocator, compilation: *const artifacts.Compil
             if (!CaseId.selected(options.rerun, source.key_ptr.*, contract.key_ptr.*, null)) continue;
             if (!try contractSelected(allocator, source.key_ptr.*, contract.key_ptr.*, artifact, options)) continue;
             const methods = artifact.evm.methodIdentifiers.map.keys();
+            var offset: usize = 0;
+            if (try sharedCampaign(allocator, source.key_ptr.*, contract.key_ptr.*, artifact, options)) |campaign| {
+                offset = if (parallel) campaign.predicates[campaign.predicates.len - 1].index + 1 else methods.len;
+                try tasks.append(allocator, .{
+                    .source = source.key_ptr.*,
+                    .name = contract.key_ptr.*,
+                    .artifact = artifact,
+                    .first = 0,
+                    .end = offset,
+                    .invariant = true,
+                    .shared = campaign,
+                });
+            }
             var first: ?usize = null;
-            for (methods, 0..) |signature, index| {
+            for (methods[offset..], offset..) |signature, index| {
                 if (!selected(source.key_ptr.*, contract.key_ptr.*, signature, options)) continue;
                 if (parallel and abi.isInvariant(signature) and unsupported(signature, options) == null) {
                     if (first) |start| try tasks.append(allocator, .{
@@ -945,8 +1049,8 @@ fn runSuites(
     rows: *std.ArrayList(Row),
     timing: *Timing,
 ) !void {
-    // Keep console output ordered. Each invariant otherwise owns an
-    // independently prepared fixture and can run alongside other tests.
+    // Keep console output ordered. Independent campaigns and the rest of
+    // the suite can otherwise run on different workers.
     const parallel = options.test_jobs > 1 and !options.show_logs;
     const tasks = try planSuites(results, compilation, options, parallel);
 
@@ -1027,36 +1131,31 @@ fn runSuite(
     const selectors = &artifact.evm.methodIdentifiers.map;
     const initial_context = host.checkpoint();
     defer host.restore(initial_context);
-    const allow_internal_revert = test_config.inlineBool(artifact.userdoc.notice, defaults.foundry_profile, "allow_internal_expect_revert") orelse defaults.allow_internal_expect_revert;
-    const isolate = test_config.inlineBool(artifact.userdoc.notice, defaults.foundry_profile, "isolate") orelse defaults.isolate;
-    executor.test_host.?.isolate = isolate;
-    host.allow_internal_expect_revert = allow_internal_revert;
+    const suite = MethodSettings.suite(artifact, defaults);
+    executor.test_host.?.isolate = suite.isolate;
+    host.allow_internal_expect_revert = suite.allow_internal_expect_revert;
     host.legacy_assertions = defaults.legacy_assertions and selectors.contains("failed()");
     host.random = .init(abi.streamSeed(defaults.fuzz.seed, source, name, "setUp()"));
     // Avoid deployment when this suite contains only filtered or unsupported tests.
     var baseline: TestWorld = .{ .state = evm.World.init(init.gpa) };
     defer baseline.deinit();
     var prepared: ?Prepared = null;
-    for (selectors.keys()[task.first..task.end], selectors.values()[task.first..task.end]) |signature, method| {
+    var remaining: []Predicate = if (task.shared) |shared| shared.predicates else &.{};
+    for (selectors.keys()[task.first..task.end], selectors.values()[task.first..task.end], task.first..) |signature, method, index| {
         if (!selected(source, name, signature, defaults)) continue;
         if (host.resource_lease) |lease| try lease.check();
         var options = defaults;
-        const notice = artifact.userdoc.methods.map.get(signature);
-        const config: test_config.Inline = .{
-            .profile = options.foundry_profile,
-            .contract = artifact.userdoc.notice,
-            .method = if (notice) |doc| doc.notice else "",
-        };
         const outcome: Outcome = outcome: {
-            if (abi.isInvariant(signature)) {
-                options.invariant.runs = config.count("invariant.runs", defaults.invariant.runs) catch
-                    break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline invariant.runs" } };
-                options.invariant.depth = config.count("invariant.depth", defaults.invariant.depth) catch
-                    break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline invariant.depth" } };
-            } else if (!std.mem.endsWith(u8, signature, "()")) {
-                options.fuzz.runs = config.count("fuzz.runs", defaults.fuzz.runs) catch
-                    break :outcome .{ .status = .failed, .detail = .{ .message = "invalid inline fuzz.runs" } };
-            }
+            const settings = suite.resolve(artifact, signature, options.foundry_profile) catch |err| break :outcome .{
+                .status = .failed,
+                .detail = .{ .message = switch (err) {
+                    error.InvalidInvariantRuns => "invalid inline invariant.runs",
+                    error.InvalidInvariantDepth => "invalid inline invariant.depth",
+                    error.InvalidFuzzRuns => "invalid inline fuzz.runs",
+                } },
+            };
+            options.invariant = settings.limits;
+            options.fuzz.runs = settings.fuzz_runs;
             if (unsupported(signature, options)) |detail|
                 break :outcome .{ .status = .unsupported, .detail = .{ .message = detail } };
             if (prepared == null) {
@@ -1068,25 +1167,33 @@ fn runSuite(
                 .ready => |address| address,
                 .failed => |failure| break :outcome failure,
             };
+            const shared = remaining.len != 0 and remaining[0].index == index;
+            if (shared) {
+                const predicate = &remaining[0];
+                remaining = remaining[1..];
+                // Execute the shared campaign once. Emit its other rows in
+                // normal signature order, including interleaved solo tests.
+                if (predicate != &task.shared.?.predicates[0]) break :outcome predicate.outcome;
+            }
             const start = std.Io.Clock.awake.now(init.io);
             const selector = try abi.selectorBytes(method);
-            const seed = abi.streamSeed(options.fuzz.seed, source, name, signature);
-            host.allow_internal_expect_revert = if (notice) |doc|
-                test_config.inlineBool(doc.notice, options.foundry_profile, "allow_internal_expect_revert") orelse allow_internal_revert
-            else
-                allow_internal_revert;
-            executor.test_host.?.isolate = if (notice) |doc|
-                test_config.inlineBool(doc.notice, options.foundry_profile, "isolate") orelse isolate
-            else
-                isolate;
+            const seed = if (shared) task.shared.?.seed else abi.streamSeed(options.fuzz.seed, source, name, signature);
+            host.allow_internal_expect_revert = settings.allow_internal_expect_revert;
+            executor.test_host.?.isolate = settings.isolate;
             // Keep the host's random stream separate from generated calldata.
             host.random = .init(seed ^ 0x6f6b65766d746573);
             const observed: Outcome = if (abi.isInvariant(signature)) stateful: {
                 const campaign: std.Progress.Node = if (options.progress) |progress| progress.campaign(name, signature, options.invariant.runs) else .none;
                 defer campaign.end();
-                break :stateful switch (options.profile_invariants) {
-                    inline else => |profiled| try runInvariant(profiled, results, init.io, options, executor, host, catalog, &baseline, destination, artifact, selector, seed, campaign),
+                var single = [_]Predicate{.init(index, selector, seed)};
+                const checks = if (shared) task.shared.?.predicates else &single;
+                const campaign_failure = switch (options.profile_invariants) {
+                    inline else => |profiled| try runInvariant(profiled, results, init.io, options, executor, host, catalog, &baseline, destination, artifact, checks, seed, campaign),
                 };
+                if (campaign_failure) |failure| for (checks) |*check| {
+                    if (check.outcome.status == .passed) check.outcome = failure;
+                };
+                break :stateful checks[0].outcome;
             } else if (std.mem.endsWith(u8, signature, "()")) single: {
                 host.reset();
                 break :single try evaluate(results, host, invoke(executor, host, &baseline, options.runtime, sender, destination, &selector, .discard), .call);
@@ -1180,6 +1287,47 @@ fn runFuzz(
 
 const InvariantCall = struct { sender: u160, target: u160, data: []const u8 };
 
+/// Every live predicate sees the same post-handler state. Predicate writes
+/// are discarded and their cheatcode random streams cannot change the next
+/// action or a sibling's result when a failing test is replayed on its own.
+fn checkPredicates(
+    results: std.mem.Allocator,
+    executor: *evm.Executor,
+    host: *Host,
+    world: *TestWorld,
+    runtime: Runtime,
+    destination: u160,
+    checks: []Predicate,
+    stats: InvariantStats,
+    calls: []const InvariantCall,
+) !bool {
+    const handler_random = host.random;
+    defer host.random = handler_random;
+    var active = false;
+    var failure_stats = stats;
+    for (checks) |*check| {
+        if (check.outcome.status != .passed) continue;
+        host.reset();
+        host.random = check.random;
+        const observed = try evaluate(results, host, invoke(executor, host, world, runtime, sender, destination, &check.selector, .discard), .call);
+        check.random = host.random;
+        if (observed.status == .passed) {
+            check.outcome = observed;
+            active = true;
+        } else if (observed.status == .failed) {
+            // Predicates failing at the same step share one immutable trace.
+            check.outcome = try invariantFailure(results, observed, failure_stats, calls);
+            failure_stats = check.outcome.invariant.?;
+        } else {
+            check.outcome = observed;
+            check.outcome.invariant = stats;
+        }
+    }
+    return active;
+}
+
+/// Predicate outcomes are recorded independently. A returned failure
+/// belongs to the fixture, handler or hook and affects all live checks.
 fn runInvariant(
     comptime profiled: bool,
     results: std.mem.Allocator,
@@ -1191,10 +1339,10 @@ fn runInvariant(
     baseline: *TestWorld,
     destination: u160,
     artifact: *const artifacts.Artifact,
-    selector: [4]u8,
+    checks: []Predicate,
     seed: u64,
     progress_node: std.Progress.Node,
-) !Outcome {
+) !?Outcome {
     var plan_arena = std.heap.ArenaAllocator.init(host.allocator);
     defer plan_arena.deinit();
     const scratch = plan_arena.allocator();
@@ -1211,10 +1359,10 @@ fn runInvariant(
                 const data = try abi.selectorBytes(method);
                 host.reset();
                 const result = invoke(executor, host, baseline, options.runtime, sender, destination, &data, .discard) catch |err|
-                    return hostFailure(results, host, err, .setup);
+                    return try hostFailure(results, host, err, .setup);
                 const checked = try observation(results, host, result, .setup);
                 if (checked.status != .passed) return checked;
-                filters.read(scratch, getter, result.output) catch |err| return hostFailure(results, host, err, .setup);
+                filters.read(scratch, getter, result.output) catch |err| return try hostFailure(results, host, err, .setup);
             }
         }
         break :discovery filters.plan(scratch, &baseline.state, catalog, destination) catch |err| {
@@ -1223,13 +1371,12 @@ fn runInvariant(
         };
     };
     const after = if (methods.get("afterInvariant()")) |method| try abi.selectorBytes(method) else null;
-    var last = initial_check: {
+    {
         const probe = InvariantTiming.Probe.begin(io, profile, "check_ns");
         defer probe.end();
-        host.reset();
-        break :initial_check try evaluate(results, host, invoke(executor, host, baseline, options.runtime, sender, destination, &selector, .discard), .call);
-    };
-    if (last.status != .passed) return invariantFailure(results, last, stats, &.{});
+        if (!try checkPredicates(results, executor, host, baseline, options.runtime, destination, checks, stats, &.{}))
+            return null;
+    }
 
     var sequence_arena = std.heap.ArenaAllocator.init(host.allocator);
     defer sequence_arena.deinit();
@@ -1278,13 +1425,13 @@ fn runInvariant(
                         stats.rejects += 1;
                         sequence_allocator.free(call.data);
                         if (stats.rejects <= options.fuzz.max_rejects) continue;
-                        return invariantFailure(results, .{
+                        return try invariantFailure(results, .{
                             .status = .failed,
                             .detail = .{ .message = "invariant assumption rejection limit exceeded" },
                         }, stats, sequence.items);
                     }
                     try sequence.append(host.allocator, call);
-                    return invariantFailure(results, try hostFailure(results, host, err, .call), stats, sequence.items);
+                    return try invariantFailure(results, try hostFailure(results, host, err, .call), stats, sequence.items);
                 };
                 stats.calls += 1;
                 try sequence.append(host.allocator, call);
@@ -1300,16 +1447,15 @@ fn runInvariant(
                     const checked = try observation(results, host, execution, .call);
                     if (checked.status != .passed) {
                         if (reverted) stats.reverts += 1;
-                        return invariantFailure(results, checked, stats, sequence.items);
+                        return try invariantFailure(results, checked, stats, sequence.items);
                     }
                 }
             }
             {
                 const probe = InvariantTiming.Probe.begin(io, profile, "check_ns");
                 defer probe.end();
-                host.reset();
-                last = try evaluate(results, host, invoke(executor, host, &world, options.runtime, sender, destination, &selector, .discard), .call);
-                if (last.status != .passed) return invariantFailure(results, last, stats, sequence.items);
+                if (!try checkPredicates(results, executor, host, &world, options.runtime, destination, checks, stats, sequence.items))
+                    return null;
             }
         }
         if (after) |check| {
@@ -1317,18 +1463,20 @@ fn runInvariant(
             defer probe.end();
             host.reset();
             const checked = try evaluate(results, host, invoke(executor, host, &world, options.runtime, sender, destination, &check, .discard), .call);
-            if (checked.status != .passed) return invariantFailure(results, checked, stats, sequence.items);
+            if (checked.status != .passed) return try invariantFailure(results, checked, stats, sequence.items);
         }
         progress_node.completeOne();
     }
-    last.invariant = stats;
-    return last;
+    for (checks) |*check| {
+        if (check.outcome.status == .passed) check.outcome.invariant = stats;
+    }
+    return null;
 }
 
 fn invariantFailure(allocator: std.mem.Allocator, observed: Outcome, stats: InvariantStats, calls: []const InvariantCall) !Outcome {
     var result = observed;
     result.invariant = stats;
-    if (result.status == .failed) {
+    if (result.status == .failed and stats.counterexample == null) {
         const trace = try allocator.alloc(InvariantStep, calls.len);
         for (calls, trace) |call, *step| {
             step.* = .{

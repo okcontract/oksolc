@@ -376,6 +376,15 @@ settings override contract settings within each profile. The active
 profile takes precedence over `default`. Inline counts override positive
 command-line and project limits.
 
+When the selected invariants in a contract have matching limits, revert
+policy and isolation settings, they share one sequence of handler calls.
+Each check sees the same state and has its own result and counterexample.
+The remaining checks continue after a failure. `afterInvariant()` runs
+once per completed sequence. Invariants returning `int256` run separately.
+Each sequence starts from the prepared fixture. Forge 1.10.0 and 1.10.1 can
+resume from a snapshot of a previous sequence, so the same run count and
+depth can reach different states.
+
 Setting `--fuzz-runs`, `--invariant-runs`, or `--invariant-depth` to zero
 marks the corresponding selected tests as `unsupported` and returns exit
 code 1. Use `--match-contract` or `--match-test` to run a subset instead.

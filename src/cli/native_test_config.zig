@@ -160,14 +160,18 @@ pub const Inline = struct {
         const text = self.value(name) orelse return base;
         return std.fmt.parseInt(u32, text, 0) catch return error.InvalidInlineCount;
     }
+
+    pub fn boolean(self: Inline, comptime name: []const u8) ?bool {
+        const text = self.value(name) orelse return null;
+        if (std.mem.eql(u8, text, "true")) return true;
+        if (std.mem.eql(u8, text, "false")) return false;
+        return null;
+    }
 };
 
 pub fn inlineBool(notice: []const u8, profile: []const u8, comptime name: []const u8) ?bool {
     const config: Inline = .{ .contract = notice, .profile = profile };
-    const text = config.value(name) orelse return null;
-    if (std.mem.eql(u8, text, "true")) return true;
-    if (std.mem.eql(u8, text, "false")) return false;
-    return null;
+    return config.boolean(name);
 }
 
 test "inline fuzz counts merge profiles by key and reject invalid integers" {
@@ -184,7 +188,7 @@ test "inline fuzz counts merge profiles by key and reject invalid integers" {
     try std.testing.expectEqual(0, try config.count("fuzz.runs", 0));
     for ([_][]const u8{ "-1", "4294967296", "true", "", "1.5" }) |invalid| {
         var text: [96]u8 = undefined;
-        config.method = try std.fmt.bufPrint(&text, "forge-config: other.fuzz.runs = {s}", .{invalid});
+        config.method = try std.mem.print(&text, "forge-config: other.fuzz.runs = {s}", .{invalid});
         try std.testing.expectError(error.InvalidInlineCount, config.count("fuzz.runs", 7));
     }
 }

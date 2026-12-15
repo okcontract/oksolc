@@ -6,7 +6,7 @@
 const std = @import("std");
 const project = @import("project_sources.zig");
 
-const ByteSet = std.StaticBitSet(256);
+const ByteSet = std.bit_set.Static(256);
 const Token = union(enum) {
     literal: u8,
     any,
@@ -28,6 +28,7 @@ pub const Pattern = struct {
         if (std.mem.findAny(u8, text, "*?[{}\\") == null)
             return .{ .text = input, .tokens = &.{}, .depth = 0 };
         var tokens: std.ArrayList(Token) = .empty;
+        errdefer tokens.deinit(arena);
         var depth: usize = 0;
         var max_depth: usize = 0;
         var i: usize = 0;
@@ -140,6 +141,7 @@ pub const Pattern = struct {
 pub fn filter(arena: std.mem.Allocator, patterns: []const Pattern, root: []const u8, cwd: []const u8, paths: []const []const u8) ![]const []const u8 {
     if (patterns.len == 0) return paths;
     var kept: std.ArrayList([]const u8) = .empty;
+    errdefer kept.deinit(arena);
     var storage: std.ArrayList(bool) = .empty;
     defer storage.deinit(arena);
     next: for (paths) |path| {
