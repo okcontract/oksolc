@@ -395,6 +395,34 @@ pub const OptimiserSuite = struct {
         profiler: ?*Profiler,
         solc_version: SolcVersion,
     ) anyerror!void {
+        return runWithScratch(
+            object.allocator,
+            meter,
+            object,
+            optimize_stack_allocation,
+            optimisation_sequence,
+            optimisation_cleanup_sequence,
+            expected_executions_per_deployment,
+            externally_used_identifiers,
+            profiler,
+            solc_version,
+        );
+    }
+
+    /// Requires validated object names. The scratch allocator is borrowed for
+    /// this call only. Persistent AST changes always use the object's allocator.
+    pub fn runWithScratch(
+        scratch_backing: std.mem.Allocator,
+        meter: ?*const EVMMetrics.GasMeter,
+        object: *Object,
+        optimize_stack_allocation: bool,
+        optimisation_sequence: []const u8,
+        optimisation_cleanup_sequence: []const u8,
+        expected_executions_per_deployment: ?usize,
+        externally_used_identifiers: ?*const NameCollector.NameSet,
+        profiler: ?*Profiler,
+        solc_version: SolcVersion,
+    ) anyerror!void {
         const allocator = object.allocator;
         const code = object.code() orelse return error.MissingObjectCode;
         const analysis_info = if (object.analysis_info) |*info| info else return error.MissingAnalysisInfo;
@@ -410,7 +438,7 @@ pub const OptimiserSuite = struct {
         else
             NameCollector.NameSet{};
         defer reserved_identifiers.deinit(allocator);
-        var scratch_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var scratch_arena = std.heap.ArenaAllocator.init(scratch_backing);
         defer scratch_arena.deinit();
         var ast_root: AST.Block = undefined;
         {
@@ -437,7 +465,7 @@ pub const OptimiserSuite = struct {
             &reserved_identifiers,
         );
         defer dispenser.deinit();
-        var function_analysis_cache = FunctionAnalysisCache.init(std.heap.smp_allocator);
+        var function_analysis_cache = FunctionAnalysisCache.init(scratch_backing);
         defer function_analysis_cache.deinit();
         var context: OptimiserStepContext = .{
             .dialect = dialect,
@@ -595,7 +623,11 @@ test "whole-object optimizer suite preserves analyzed ownership" {
     defer meter.deinit();
     var profiler = Profiler.init(allocator, std.testing.io);
     defer profiler.deinit();
-    try OptimiserSuite.runProfiled(&meter, object, false, "u", "", null, null, &profiler);
+    try object.validateNames();
+    var scratch = std.testing.FailingAllocator.init(allocator, .{});
+    try OptimiserSuite.runWithScratch(scratch.allocator(), &meter, object, false, "u", "", null, null, &profiler, .default);
+    try std.testing.expect(scratch.allocations > 0);
+    try std.testing.expectEqual(scratch.allocated_bytes, scratch.freed_bytes);
     try std.testing.expect(object.code() != null);
     try std.testing.expect(object.analysis_info != null);
     try std.testing.expect(profiler.metricsFor(UnusedPruner.name) != null);

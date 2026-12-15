@@ -4,7 +4,7 @@
 import { createArtifactBrowser } from './artifacts.ts';
 import { createSourcePosition } from './source-position.ts';
 import { createSummary } from './summary.ts';
-import { $, element, button, badge } from './ui.ts';
+import { $, element, button, badge, downloadBlob } from './ui.ts';
 import { errorMessage, isObject, objectValue, parse } from './decode.ts';
 import { choice, decodeResponse, panels, parseDiagnostic, queryString, tabs } from './model.ts';
 import type { CompilationRow, ContractRow, FileData, FileRow, LinkedSpan, ListRoute, LiveStatus, Navigation, Params, Response, Route, Row } from './model.ts';
@@ -30,6 +30,21 @@ let panelAbort = new AbortController();
 let compilationOffset = 0, compilationGeneration = 0;
 let workspaceRevision: number | null | undefined = null;
 let live: LiveStatus | null = null;
+const tokenKey = 'oksolc.browser.token';
+function readToken() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const supplied = fragment.get('token');
+  if (supplied !== null) {
+    fragment.delete('token');
+    history.replaceState(null, '', fragment.size ? '#' + fragment : location.pathname);
+  }
+  try {
+    if (supplied === null) return sessionStorage.getItem(tokenKey);
+    sessionStorage.setItem(tokenKey, supplied);
+  } catch { /* Storage may be disabled. The link still works until reload. */ }
+  return supplied;
+}
+let token = readToken();
 let followLatest = !(Number(new URLSearchParams(location.hash.slice(1)).get('compilation')) > 0);
 const sourceCache = new Map<string, FileData>();
 const artifacts = createArtifactBrowser({ element, button, jsonTree });
@@ -43,12 +58,23 @@ const summary = createSummary(() => {
 });
 function renderSummary() { summary(summaryRows, (state.compilation ?? 0) > 0); }
 
-function apiUrl(route: Route, params: Params = {}) {
+async function fetchApi(route: Route, params: Params, signal: AbortSignal) {
+  const signIn = 'Open the private link printed by oksolc for this session.';
+  if (!token) throw new Error(signIn);
   const query = queryString({ ...(state.compilation === null ? {} : { compilation: state.compilation }), ...params });
-  return `/api/${route}?${query}`;
+  const response = await fetch(`/api/${route}?${query}`, {
+    signal, mode: 'same-origin', credentials: 'omit', redirect: 'error',
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  if (response.status === 401) {
+    token = null;
+    try { sessionStorage.removeItem(tokenKey); } catch { /* Storage disabled. */ }
+    throw new Error(signIn);
+  }
+  return response;
 }
 async function api<R extends Route>(route: R, params: Params = {}, signal = navigationAbort.signal): Promise<Response<R>> {
-  const response = await fetch(apiUrl(route, params), { signal });
+  const response = await fetchApi(route, params, signal);
   const data: unknown = await response.json();
   if (!response.ok) throw new Error(isObject(data) && typeof data.error === 'string' ? data.error : `HTTP ${response.status}`);
   try { return decodeResponse(route, data); }
@@ -202,7 +228,7 @@ async function pollLive() {
       renderLive();
     }
   } finally {
-    if (live?.live !== false) setTimeout(pollLive, 750);
+    if (token && live?.live !== false) setTimeout(pollLive, 750);
   }
 }
 
@@ -315,8 +341,6 @@ async function navigateFromHash() {
   const snapshot = compilations.find((row) => row.id === compilation);
   $('snapshot-origin').textContent = compilation === 0 ? 'workspace' : snapshot?.origin || 'snapshot';
   $('timestamp').textContent = snapshot?.created_at || '';
-  $('download-output').href = apiUrl('output');
-  $('download-request').href = apiUrl('request');
   $('download-output').hidden = compilation === 0;
   $('download-request').parentElement?.toggleAttribute('hidden', compilation === 0);
   const parts = state.source.split('/');
@@ -582,8 +606,27 @@ document.addEventListener('keydown', (event) => {
     document.body.classList.remove('menu-open'); $('menu-toggle').setAttribute('aria-expanded', 'false');
   }
 });
-window.addEventListener('hashchange', () => navigateFromHash().catch((error) => { if (!(error instanceof Error && error.name === 'AbortError')) $('view-status').textContent = `Could not load this view: ${errorMessage(error)}`; report(error); }));
+for (const route of ['output', 'request'] as const) {
+  const control = $(`download-${route}`);
+  control.addEventListener('click', async () => {
+    control.disabled = true;
+    try {
+      const response = await fetchApi(route, {}, navigationAbort.signal);
+      if (!response.ok) throw new Error(`Export failed (HTTP ${response.status})`);
+      downloadBlob(await response.blob(), route + '.json');
+    } catch (error) { report(error); }
+    finally { control.disabled = false; }
+  });
+}
+window.addEventListener('hashchange', () => {
+  // Opening a fresh launch link in this tab may change only the fragment.
+  if (new URLSearchParams(location.hash.slice(1)).has('token')) return location.reload();
+  navigateFromHash().catch((error) => {
+    if (!(error instanceof Error && error.name === 'AbortError')) $('view-status').textContent = `Could not load this view: ${errorMessage(error)}`;
+    report(error);
+  });
+});
 try { live = await api('status', {}, AbortSignal.timeout(15000)); await loadCompilations(); await navigateFromHash(); }
 catch (error) { empty($('content'), 'Snapshot unavailable', errorMessage(error)); report(error); }
 
-pollLive();
+if (token) pollLive();

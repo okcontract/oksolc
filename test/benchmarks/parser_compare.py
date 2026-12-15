@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ReleaseFast frontend snapshots without modifying the Git index.
+"""Compare frontend snapshots built in fast mode without modifying the Git index.
 
 Example: python3 test/benchmarks/parser_compare.py --output /tmp/frontend-bench
 Use --variant name=git:REV or name=src:/absolute/path/to/src to select snapshots.
@@ -51,7 +51,7 @@ def main():
     if any((workload in PROJECT_WORKLOADS) != bool(args.request) for workload in workloads):
         parser.error("project workloads require --request and cannot mix with microbenchmarks")
     metadata = {"zig": command(["zig", "version"]).stdout.strip(), "machine": platform.platform(),
-                "rounds": args.rounds, "optimize": "ReleaseFast", "allocator": "c_allocator", "variants": {}}
+                "rounds": args.rounds, "optimize": "fast", "allocator": "c_allocator", "variants": {}}
     inputs = output / "benchmark"
     inputs.mkdir()
     root_name = "parser_project.zig" if args.request else "parser.zig"
@@ -106,7 +106,7 @@ def main():
         binary = snapshot / "probe"
         src = snapshot / "src"
         print(f"Building {name}", flush=True)
-        build = ["zig", "build-exe", "-O", "ReleaseFast", "-lc", "--dep", "frontend",
+        build = ["zig", "build-exe", "-O", "fast", "-lc", "--dep", "frontend",
                  f"-Mroot={inputs / root_name}", "--dep", "big_int", "--dep", "cxx_compat",
                  f"-Mfrontend={src / 'modules.zig'}", f"-Mbig_int={src / 'libsolutil/big_int.zig'}",
                  "--dep", "big_int", f"-Mcxx_compat={src / 'cxx_compat/root.zig'}",

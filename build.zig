@@ -34,11 +34,13 @@ pub fn build(b: *std.Build) !void {
         "browser",
         "Include the web browser (requires Bun and TypeScript)",
     ) orelse false;
-    const strip_cli = b.option(
+    const okevm_enabled = b.option(bool, "okevm", "Include native Solidity tests (default: true)") orelse true;
+    const local_okevm = b.option(bool, "local-okevm", "Use ../okevm instead of the pinned engine") orelse false;
+    const strip_binaries = b.option(
         bool,
         "strip",
-        "Strip debug information from the oksolc executable",
-    ) orelse false;
+        "Strip debug information from oksolc and libsolc (default for release builds)",
+    ) orelse (optimize != .debug);
     const benchmark_runs = b.option(
         u32,
         "benchmark-runs",
@@ -181,7 +183,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{.{ .name = "c", .module = sqlite_c_module }},
     });
 
-    const compiler_module = b.createModule(.{
+    const compiler_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/compiler.zig"),
         .target = target,
         .optimize = optimize,
@@ -194,13 +196,18 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "zqlite", .module = zqlite_module },
             .{ .name = "yyjson_adapter_c", .module = translated_yyjson_adapter.mod },
         },
-    });
-    CompilerNative.link(b, compiler_module, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{});
+    };
+    // Set stripping on artifact roots only. Zig 0.17.1 can crash when an
+    // unstripped test or helper imports a module with stripping forced on.
+    const compiler_module = b.createModule(compiler_options);
+    const libsolc_module = b.createModule(compiler_options);
+    libsolc_module.strip = strip_binaries;
+    CompilerNative.link(b, &.{ libsolc_module, compiler_module }, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{});
 
     const libsolc_library = b.addLibrary(.{
         .name = "solc",
         .linkage = .dynamic,
-        .root_module = compiler_module,
+        .root_module = libsolc_module,
     });
     libsolc_library.installHeader(b.path("include/libsolc.h"), "libsolc.h");
     const libsolc_identity_validation = addCompilerBuildIdentityValidation(
@@ -231,29 +238,46 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
     });
+    const output_path_module = b.createModule(.{
+        .root_source_file = b.path("src/cli/output_path.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const cli_options = b.addOptions();
     cli_options.addOption(bool, "browser_enabled", browser_enabled);
+    cli_options.addOption(bool, "native_tests_enabled", okevm_enabled);
     const cli_module = b.createModule(.{
         .root_source_file = b.path("src/cli/main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = strip_cli,
+        .strip = strip_binaries,
         .imports = &.{
             .{ .name = "clap", .module = clap_dependency.module("clap") },
             .{ .name = "solidity", .module = solidity_module },
             .{ .name = "toml", .module = toml_dependency.module("toml") },
             .{ .name = "zqlite", .module = zqlite_module },
+            .{ .name = "output_path", .module = output_path_module },
         },
     });
     cli_module.addOptions("cli_options", cli_options);
+    if (target.result.os.tag == .macos)
+        cli_module.addCSourceFile(.{ .file = b.path("src/cli/adaptive_macos.c") });
+    const engine = if (okevm_enabled)
+        try b.dependencyLazy(if (local_okevm) "local_okevm" else "okevm", .{ .target = target, .optimize = optimize })
+    else
+        null;
+    if (engine) |dep| cli_module.addImport("okevm", dep.module("evm"));
     if (browser_enabled) {
         const httpz_dependency = try b.dependencyLazy("httpz", .{ .target = target, .optimize = optimize });
         cli_module.addImport("httpz", httpz_dependency.module("httpz"));
     }
     @import("build_support/browser.zig").build(b, if (browser_enabled) cli_module else null);
+    // Use LLVM for binaries executing okevm on AArch64 with Zig 0.17.1.
+    const engine_llvm: ?bool = if (okevm_enabled and target.result.cpu.arch.isAARCH64()) true else null;
     const cli = b.addExecutable(.{
         .name = "oksolc",
         .root_module = cli_module,
+        .use_llvm = engine_llvm,
     });
     const cli_identity_validation = addCompilerBuildIdentityValidation(
         b,
@@ -261,6 +285,16 @@ pub fn build(b: *std.Build) !void {
         compiler_build_validation_identity,
     );
     const install_cli = b.addInstallArtifact(cli, .{});
+    if (engine) |dep| {
+        for ([_][]const u8{
+            "LICENSE",                   "NOTICE",                   "third_party/secp256k1/COPYING", "third_party/mcl/COPYRIGHT",
+            "third_party/c-kzg/LICENSE", "third_party/blst/LICENSE", "third_party/brotli/LICENSE",    "third_party/op-revm/LICENSE",
+            "third_party/base/LICENSE",
+        }) |file| {
+            const path = b.fmt("share/licenses/oksolc/okevm/{s}", .{file});
+            install_cli.step.dependOn(&b.addInstallFile(dep.path(file), path).step);
+        }
+    }
     dependOnValidation(&install_cli.step, cli_identity_validation);
     b.getInstallStep().dependOn(&install_cli.step);
     b.step("build-cli", "Install the oksolc CLI").dependOn(&install_cli.step);
@@ -316,9 +350,7 @@ pub fn build(b: *std.Build) !void {
     const parser_fuzz_module = b.createModule(.{
         .root_source_file = b.path("src/fuzz_parser.zig"),
         .target = target,
-        // Zig 0.16.0's Debug test runner cannot rebuild fuzz tests with
-        // coverage instrumentation. ReleaseSafe retains safety checks and is
-        // fast enough for sustained fuzzing.
+        // Keep runtime safety checks enabled during optimized fuzzing.
         .optimize = .safe,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_module },
@@ -352,7 +384,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "yyjson_adapter_c", .module = translated_yyjson_adapter.mod },
         },
     });
-    CompilerNative.link(b, standard_json_fuzz_compiler_module, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{no_native_fuzz_c_coverage});
+    CompilerNative.link(b, &.{standard_json_fuzz_compiler_module}, yyjson_dependency.path("src"), compiler_build_validation_identity.file, &.{no_native_fuzz_c_coverage});
     const standard_json_fuzz_module = b.createModule(.{
         .root_source_file = b.path("src/fuzz_standard_json.zig"),
         .target = target,
@@ -409,6 +441,31 @@ pub fn build(b: *std.Build) !void {
     dependOnValidation(&cli_version_smoke.step, cli_identity_validation);
     b.step("version-smoke", "Check product and solc-compatible version reporting").dependOn(&cli_version_smoke.step);
     cli_smoke_step.dependOn(&cli_version_smoke.step);
+
+    if (engine) |dep| {
+        const isolation = b.addRunArtifact(cli);
+        isolation.addArgs(&.{ "test", "--no-cache", "--solc-version", "0.8.36", "--evm-version", "osaka", "--fork", "Osaka" });
+        isolation.addFileArg2(b.path("test/zig/cli/NativeIsolation.t.sol"), .{});
+        const native_test_smoke = b.addSystemCommand(&.{"python3"});
+        native_test_smoke.step.dependOn(&isolation.step);
+        native_test_smoke.addFileArg2(b.path("test/zig/cli/native_test_smoke.py"), .{});
+        native_test_smoke.addArtifactArg2(cli, .{});
+        dependOnValidation(&native_test_smoke.step, cli_identity_validation);
+        const native_smoke = b.step("native-test-smoke", "Compile and run native Solidity fixtures");
+        native_smoke.dependOn(&native_test_smoke.step);
+        const snapshots = b.addTest(.{
+            .name = "native-snapshot-tests",
+            .use_llvm = engine_llvm,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cli/native_test_snapshot.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "okevm", .module = dep.module("evm") }},
+            }),
+        });
+        native_smoke.dependOn(&b.addRunArtifact(snapshots).step);
+        cli_smoke_step.dependOn(&native_test_smoke.step);
+    }
 
     const cli_help_command = b.addRunArtifact(cli);
     isolateCliSmokeEnvironment(b, cli_help_command);
@@ -1035,7 +1092,7 @@ pub fn build(b: *std.Build) !void {
 
     const test_step = b.step("test", "Run all Zig tests and smoke tests");
     test_step.dependOn(check_step);
-    // CI runs these in Debug and the compiler interfaces in ReleaseFast, so
+    // CI runs these in debug and the compiler interfaces in fast, so
     // the broad suite does not optimize another copy of every test binary.
     const unit_test_step = b.step("test-unit", "Run unit, ownership, and terminal tests without compiler smoke tests or fuzzers");
     test_step.dependOn(unit_test_step);
@@ -1153,7 +1210,7 @@ pub fn build(b: *std.Build) !void {
     const gas_meter_tests = b.addTest(.{
         .name = "gas-meter",
         .root_module = compiler_module,
-        .filters = &.{ "compiler module inventory", "MCOPY gas", "gas schedule", "gas consumption", "state-aware gas", "data gas" },
+        .filters = &.{ "compiler module inventory", "MCOPY gas", "gas schedule", "gas consumption", "state-aware gas", "data gas", "EVM Yul gas metrics" },
     });
     const run_gas_meter_tests = b.addRunArtifact(gas_meter_tests);
     dependOnValidation(&run_gas_meter_tests.step, addCompilerBuildIdentityValidation(b, gas_meter_tests, compiler_build_validation_identity));
@@ -1240,7 +1297,7 @@ pub fn build(b: *std.Build) !void {
     unit_test_step.dependOn(&run_yul_construction.step);
     const structured_yul_tests = b.addTest(.{
         .root_module = compiler_module,
-        .filters = &.{ "compiler module inventory", "source locations", "source snippets", "escaped string content", "Yul AST builder", "Yul AST template", "printer renders", "Yul stack", "AST copier", "object code transfer", "stack compression", "stack limit eva", "disambiguator", "function specializer", "object optimizer", "compiler session propagates cache OOM", "backend cache", "code size warnings", "structured Yul", "compiler session reloads optimized Yul", "compiler session reuses backend layers", "Yul simplification", "expression simplifier", "constant EVM arithmetic", "expression classes" },
+        .filters = &.{ "compiler module inventory", "source locations", "source snippets", "escaped string content", "Yul AST builder", "Yul AST template", "printer renders", "Yul stack", "AST copier", "object code transfer", "stack compression", "stack limit eva", "disambiguator", "function specializer", "object optimizer", "compiler session propagates cache OOM", "backend cache", "code size warnings", "structured Yul", "compiler session reloads optimized Yul", "compiler session reuses backend layers", "Yul simplification", "expression simplifier", "constant EVM arithmetic", "expression classes", "expression hashes" },
     });
     structured_yul_tests.stack_size = 32 * 1024 * 1024;
     structured_yul_step.dependOn(&b.addRunArtifact(structured_yul_tests).step);
@@ -1252,7 +1309,7 @@ pub fn build(b: *std.Build) !void {
     structured_yul_step.dependOn(&run_structured_yul_artifact_tests.step);
     const parallel_group_tests = b.addTest(.{
         .root_module = compiler_module,
-        .filters = &.{ "compiler module inventory", "parallel group cancellation", "parallel prepared jobs", "parallel session callbacks", "concurrent duplicate compilations", "Solidity progress callbacks", "source callbacks reject" },
+        .filters = &.{ "compiler module inventory", "parallel group cancellation", "parallel prepared jobs", "parallel session callbacks", "concurrent duplicate compilations", "Solidity coherence is rechecked", "cached Yul responses", "object optimizer single-flight gate", "object optimizer eviction cannot retire", "Solidity progress callbacks", "source callbacks reject" },
     });
     const run_parallel_group_tests = b.addRunArtifact(parallel_group_tests);
     parallel_group_tests.stack_size = 32 * 1024 * 1024;
@@ -1275,6 +1332,7 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "output_path", .module = output_path_module },
             .{ .name = "zqlite", .module = zqlite_module },
             .{ .name = "solidity", .module = solidity_module },
         },
@@ -1661,7 +1719,7 @@ fn addBenchmarks(
 ) void {
     const build_benchmarks_step = b.step(
         "build-benchmarks",
-        "Build ReleaseFast benchmark executables in parallel without running them",
+        "Build benchmark executables in fast mode in parallel without running them",
     );
     if (benchmarkGuard(b, build_benchmarks_step, target, optimize, 1)) {
         build_benchmarks_step.dependOn(&cli.step);
@@ -1689,7 +1747,7 @@ fn addBenchmarks(
     }
     const benchmark_local_step = b.step(
         "benchmark-local",
-        "Compare ReleaseFast oksolc with system solc on three local fixtures",
+        "Compare oksolc in fast mode with system solc on three local fixtures",
     );
     if (benchmarkGuard(b, benchmark_local_step, target, optimize, benchmark_runs)) {
         const benchmark_local = b.addSystemCommand(&.{
@@ -1779,7 +1837,7 @@ fn addBenchmarks(
 
     const benchmark_external_step = b.step(
         "benchmark-external",
-        "Compare ReleaseFast oksolc output and performance with solc on 14 external projects",
+        "Compare oksolc and solc on 14 external projects using fast mode",
     );
     if (benchmarkGuard(b, benchmark_external_step, target, optimize, benchmark_runs)) {
         const benchmark_external = b.addSystemCommand(&.{
@@ -1833,7 +1891,7 @@ fn benchmarkGuard(
     runs: u32,
 ) bool {
     if (optimize != .fast) {
-        step.dependOn(&b.addFail("benchmark requires -Doptimize=ReleaseFast").step);
+        step.dependOn(&b.addFail("benchmark requires -Doptimize=fast").step);
         return false;
     }
     if (!target.query.isNative()) {

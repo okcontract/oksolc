@@ -8,6 +8,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -17,6 +18,13 @@ def main():
         result = subprocess.run([probe], input=data, capture_output=True, timeout=5)
         assert result.returncode == 0, result.stderr
         assert result.stdout == expected, result.stdout
+    with tempfile.TemporaryFile() as source:
+        source.write(b"AB")
+        source.seek(0)
+        for kwargs in ({"stdin": source}, {"input": b"AB"}):
+            result = subprocess.run([probe, "repeat"], capture_output=True, timeout=5, **kwargs)
+            assert result.returncode == 0, result.stderr
+            assert result.stdout == b"AB", result.stdout
     if os.name != "posix":
         print("terminal probe: redirected input passed; pseudo-terminal unavailable")
         return

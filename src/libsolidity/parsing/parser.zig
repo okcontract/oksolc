@@ -21,6 +21,7 @@ const TokenModule = @import("../../liblangutil/token.zig");
 const Version = @import("../interface/version.zig");
 const YulAST = @import("../../libyul/ast.zig");
 const YulParser = @import("../../libyul/asm_parser.zig");
+const YulStrings = @import("../../libyul/yul_string.zig");
 const EVMDialect = @import("../../libyul/backends/evm/evm_dialect.zig");
 
 const Token = TokenModule.Token;
@@ -227,6 +228,11 @@ pub const Parser = struct {
     }
 
     pub fn parse(self: *Parser) ParseError!*AST.Node {
+        // Inline assembly can outlive this compilation through a reused source.
+        // The syntax arena owns all repository storage until the tree is released.
+        var names = try YulStrings.Repository.init(self.tree.arena_state.allocator());
+        const name_scope = YulStrings.activate(&names);
+        defer name_scope.deinit();
         var factory = NodeFactory.init(self);
         var nodes: std.ArrayList(*AST.Node) = .empty;
         defer nodes.deinit(self.allocator);

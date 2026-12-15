@@ -77,10 +77,10 @@ compatibility target. See the [changelog](CHANGELOG.md) for release history.
 
 ```console
 $ oksolc version
-oksolc 0.2.5 (Solidity 0.8.39)
+oksolc 0.3.0 (Solidity 0.8.39)
 $ oksolc --version
 oksolc, a solidity compiler commandline interface
-Version: 0.8.39+oksolc.0.2.5
+Version: 0.8.39+oksolc.0.3.0
 ```
 
 `oksolc version --json` returns `version` (the product version),
@@ -134,6 +134,7 @@ same revision. Standard JSON and C ABI callers need no migration.
 ## Requirements
 
 - Zig `0.17.1`
+- [okevm](https://github.com/okcontract/okevm) 0.1.0 for native tests (fetched by Zig)
 - TypeScript `7.0.2` (`tsc`) and Bun `1.4.5` only for the optional web browser
 - libc and a working C toolchain
 - Clang with ASan/UBSan runtimes for `fuzz-json-adapter` and `fuzz` (limited to
@@ -148,22 +149,34 @@ The first Zig build downloads the dependencies declared in `build.zig.zon`.
 
 ## Build and install
 
-Build the CLI, shared library, and C header:
+Install the compiler and native Solidity test runner with Homebrew.
 
 ```sh
-zig build -Doptimize=ReleaseFast
+brew install okcontract/tap/oksolc
+brew test okcontract/tap/oksolc
 ```
 
-The executable is at `zig-out/bin/oksolc`; the library and header are in
-`zig-out/lib` and `zig-out/include`. Add `zig-out/bin` to your `PATH` or install
-to a different prefix:
+If Homebrew asks for trust, run `brew trust --formula okcontract/tap/oksolc`
+and repeat the install command.
+
+To build the CLI, shared library and C header from source, run
 
 ```sh
-zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
+zig build install -Doptimize=fast
 ```
 
-For development, omit `-Doptimize` for Debug mode, or use
-`-Doptimize=ReleaseSafe` for an optimized build with runtime safety checks. To
+The default CLI includes `oksolc test`. Zig fetches the engine archive
+pinned by revision and package hash in `build.zig.zon`. No Git submodule,
+sibling checkout or Forge installation is required. Use `-Dokevm=false` for
+a compiler-only build. Engine notices are installed under
+`share/licenses/oksolc/okevm`.
+
+The executable is at `zig-out/bin/oksolc`. The library and header are in
+`zig-out/lib` and `zig-out/include`. Add `zig-out/bin` to your `PATH` or append
+`--prefix "$HOME/.local"` to the build command.
+
+For development, omit `-Doptimize` for `debug` mode, or use
+`-Doptimize=safe` for an optimized build with runtime safety checks. To
 build only the CLI, use `zig build build-cli`.
 
 The yyjson adapter, yyjson, and SQLite compile as separate build jobs shared by
@@ -182,15 +195,17 @@ nor TypeScript. To include `oksolc browse` and `oksolc serve --browse`, install
 the pinned browser tools and opt in:
 
 ```sh
-zig build -Doptimize=ReleaseFast -Dbrowser=true
+zig build -Doptimize=fast -Dbrowser=true
 ```
 
-Distribution builds can strip debug information and select a target:
+Release builds strip debug information from `oksolc` and `libsolc` by default.
+Use `-Dstrip=false` to keep symbols for debugging. For distribution, select a
+target and keep stripping enabled.
 
 ```sh
-zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast -Dstrip=true \
+zig build -Dtarget=aarch64-macos -Doptimize=fast -Dstrip=true \
   --prefix build/macos-arm64
-zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dstrip=true \
+zig build -Dtarget=x86_64-linux-gnu -Doptimize=fast -Dstrip=true \
   --prefix build/linux-amd64
 ```
 
@@ -218,16 +233,37 @@ explicit base path).
 AS of now, source paths must stay within the configured roots and cannot contain
 symlinks.
 
-Independent contract backends can compile in parallel. `--jobs` sets total
-concurrency, including the main thread:
+Independent contract backends compile in parallel by default, using up to
+two jobs including the main thread. Use `--jobs 1` to run serially or set a
+higher limit for large projects.
 
 ```sh
-oksolc compile --parallel --jobs 4 Contract.sol Library.sol
+oksolc compile --jobs 4 Contract.sol Library.sol
+oksolc compile --adaptive Contract.sol Library.sol
 ```
+
+Use `--adaptive` on `compile`, `standard-json`, `test`, `serve`, `watch` or
+`browse` to adjust concurrency as work becomes available. It starts with
+up to two jobs and adds at most one every 100 ms while the current jobs
+are busy. It checks available memory, peak process memory and system load
+between contracts and test suites. Under pressure it lets running jobs
+finish and admits fewer new ones. A single job can still exceed
+available memory.
+
+Adaptive mode uses at most eight jobs and respects the physical core count
+on macOS and Linux. On Linux it also checks CPU affinity and cgroup v2 CPU
+and memory limits. Missing host measurements restrict the scheduler to
+at most two jobs. Use `--adaptive --jobs 4` to set a lower ceiling.
 
 Add `--progress` for terminal progress, or `--profile-optimizer FILE` to save
 compiler timings as JSON. Run `oksolc --help` or `oksolc <command> --help` for
 all options.
+
+Use real directories for `-o`, `--profile-optimizer`, and browser `--database`
+paths. The CLI rejects symlinks in parent directories, including during
+watch updates. To write outside the project, specify the destination
+directly. Output and profile files can use new directories. For an explicit
+database path, create the parent directory first.
 
 ## Use with Foundry
 
@@ -245,13 +281,198 @@ optimizer_runs = 200
 Then run `forge build` as usual. Run `forge clean` first if you need to rebuild
 artifacts produced by a previous compiler.
 
-To enable parallel compilation for the project, add an `oksolc.toml` alongside
-`foundry.toml`:
+To change the default job limit for the project, add an `oksolc.toml`
+alongside `foundry.toml`. Set `parallel = false` to run serially. This
+example enables adaptive scheduling up to four jobs, including when Forge
+invokes `oksolc --standard-json`.
 
 ```toml
-parallel = true
+adaptive = true
 jobs = 4
 ```
+
+Omit `adaptive` for a fixed limit. An explicit `--jobs N` or `--parallel`
+selects fixed scheduling for that run unless you also pass `--adaptive`.
+
+## Run Solidity tests
+
+For engine development, use `-Dlocal-okevm=true` to build against a
+sibling `../okevm` checkout. Both debug and release builds otherwise use
+the pinned engine.
+To rebuild only the CLI and run a project, use
+
+```sh
+zig build build-cli -Doptimize=fast
+./zig-out/bin/oksolc test --base-path /path/to/solidity-project
+```
+
+With `oksolc` on your `PATH`, run these commands from a Solidity project.
+
+```sh
+oksolc test
+oksolc test --match-contract Vault --match-test testDeposit --json
+oksolc test --rerun-failed
+```
+
+`--rerun-failed` matches each saved source, contract, and test signature.
+If a test was renamed, removed, or filtered out, the command exits with
+code 1 and keeps its ID alongside any tests that still fail. JSON reports
+list missing IDs in `unresolved`. If a replay runs only some saved tests,
+the next retry uses the original sources and filters with the latest
+execution settings, including the fuzz seed, for all remaining tests.
+Run the full suite with `oksolc test` to replace the history after an
+intentional rename or removal.
+
+The runner discovers installed Solidity packages in `lib` and `node_modules`
+by default. Set `libs = ["vendor"]` in the active Foundry profile to change
+the directories, or `auto_detect_remappings = false` to disable discovery.
+The runner searches within the project and configured include paths. It
+uses `remappings.txt` first, then `foundry.toml`, then discovered packages.
+Nested libraries can use their own installed version of a dependency.
+
+`gas_limit` sets the budget for each deployment and call and the initial
+value of `block.gaslimit`. The runner accepts integers and quoted decimal
+values from 1 through 9223372036854775807. `"max"` selects that upper
+bound. `--gas-limit` overrides the profile setting.
+
+The profile's `skip` list filters test sources, including explicitly named
+files, before compilation. For example, `skip = ["test/slow/**", "Legacy"]`
+excludes the slow directory and files with `Legacy` in their name. A test
+can still import a skipped file as a dependency.
+
+The runner checks the global assertion flag set by `forge-std`'s `fail()`
+even when the test returns normally. For older suites that only expose a
+`failed()` getter, set `legacy_assertions = true` in the active profile or
+use `FOUNDRY_LEGACY_ASSERTIONS=true`.
+
+A failed `vm.expectRevert` or `vm.expectPartialRevert` check fails the test
+even if Solidity catches the resulting `CheatcodeError` or discards a
+low-level call or creation result. Forge 1.10.1 can report these tests as
+passed.
+
+Changes made by `vm.deal`, `vm.setNonce`, and `vm.setNonceUnsafe` survive a
+caught call revert. So do transfers, storage writes, and deployments from
+successful `vm.executeTransaction` calls. The enclosing call's own changes
+roll back, and each test and fuzz trial starts from its prepared fixture.
+
+`vm.readLine(path)` reads one UTF-8 line at a time from a project file or
+an in-memory fixture. It strips LF or CRLF and returns an empty string at
+end of file. Equivalent paths share a cursor until `vm.closeFile(path)`
+resets it. Cursors survive caught reverts and snapshot restores within a
+call. Each test and fuzz trial starts at the beginning. Disk reads default
+to project files under the working directory. Use `--allow-read PATH` to
+select readable project files or directories.
+
+`vm.executeTransaction` checks the signed nonce and gas limits, but charges
+no gas fees. The sender only needs to cover the transferred value. A rejected
+transaction leaves the nonce unchanged. If execution reverts or halts,
+the caller can catch `CheatcodeError(string)`. The sender's nonce increment
+and accepted EIP-7702 authorizations survive the revert.
+
+The runner finalizes a signed transaction before `vm.executeTransaction`
+returns. Under Shanghai, a successful `SELFDESTRUCT` therefore removes code
+and storage immediately. From Cancun onward, deletion requires creation
+in that same signed transaction.
+
+A snapshot restored during its original invocation includes pending account
+changes. When a later test restores a `setUp()` snapshot, the runner has
+already applied the snapshot's account deletions and cleared its transient
+storage. The snapshot retains its warm account and storage accesses.
+
+The test sender and recipient start warm. `vm.cool` can cool either account,
+including a contract that calls itself in isolation. Precompiles and the
+block beneficiary stay warm.
+
+After a `setUp()` snapshot restore, contracts on the current call stack
+stay loaded. For example, a test can call `vm.cool(address(this))` and then
+send itself a signed transaction with `vm.executeTransaction`. Its next
+`EXTCODESIZE` pays the cold access cost, as in Forge 1.10.0. Forge 1.10.1
+warms the account again. For accounts loaded only during `setUp()`, the
+runner clears that history as Forge 1.10.1 does.
+
+After a caught revert the runner reapplies signed balance changes to the
+caller's restored balances. If a debit would overdraw an account or a credit
+would overflow its balance, the test fails before any changes are replayed.
+Forge 1.10.1 clamps each balance independently in this case, which can create
+or destroy value.
+
+The runner discovers Solidity suites under the configured test directory
+(default `test/`) and runs unit tests, fuzz tests and invariant campaigns.
+Use `--base-path PATH` to select another project or pass a specific source
+file. See `oksolc test --help` for campaign limits, seeds, filters, and worker
+settings.
+
+`oksolc test` uses the same job limit for compilation and test execution.
+Use `--jobs N` to set both limits, or `--test-jobs N` to override only the
+test worker count. The phases run in sequence unless you pass `--overlap`,
+which reserves a worker for early tests within the larger of the two
+limits. `--show-logs` runs tests serially. In `--adaptive` mode both phases
+share the same scheduling policy and `--test-jobs` sets the test ceiling.
+If only one job is available at startup, the phases run in sequence.
+
+Use `/// forge-config: default.fuzz.runs = 32` on a contract or test to
+override its fuzz count. The runner resolves `invariant.runs` and
+`invariant.depth` the same way, independently for each key. Method
+settings override contract settings within each profile. The active
+profile takes precedence over `default`. Inline counts override positive
+command-line and project limits.
+
+When the selected invariants in a contract have matching limits, revert
+policy and isolation settings, they share one sequence of handler calls.
+Each check sees the same state and has its own result and counterexample.
+The remaining checks continue after a failure. `afterInvariant()` runs
+once per completed sequence. Invariants returning `int256` run separately.
+Each sequence starts from the prepared fixture. Forge 1.10.0 and 1.10.1 can
+resume from a snapshot of a previous sequence, so the same run count and
+depth can reach different states.
+
+Setting `--fuzz-runs`, `--invariant-runs`, or `--invariant-depth` to zero
+marks the corresponding selected tests as `unsupported` and returns exit
+code 1. Use `--match-contract` or `--match-test` to run a subset instead.
+
+Fork cheatcodes have no network access by default. For RPC-backed tests,
+define an endpoint alias in `foundry.toml`.
+
+```toml
+[rpc_endpoints]
+mainnet = "${MAINNET_RPC_URL}"
+```
+
+A Solidity fixture can call `vm.createSelectFork("mainnet", blockNumber)`.
+Pass the endpoint with `oksolc test --test-env "MAINNET_RPC_URL=$MAINNET_RPC_URL"`.
+Assignments to names ending in `_RPC` or `_RPC_URL` let tests read the value
+and use that exact HTTP(S) URL for forks. With repeated assignments to a
+name, only the last one applies.
+
+Use `--allow-fork-rpc` for literal URLs in Solidity or project configuration.
+For example, to allow a local Anvil node, run
+`oksolc test --allow-fork-rpc http://127.0.0.1:8545`. Repeat the option for
+each trusted URL. The full HTTP(S) URL after alias and variable expansion
+must match exactly, including port, path and query. URLs with user info or
+fragments are unsupported. Project settings and `vm.setEnv` cannot grant
+access. Supply the same permissions again when replaying failures.
+
+`RUN_FORK_TESTS=true` opts into Ethereum mainnet, Optimism, Base and
+Arbitrum One. The runner uses the corresponding `MAINNET_RPC_URL`,
+`OPTIMISM_RPC_URL`, `BASE_RPC_URL` and `ARBITRUM_RPC_URL` settings. For
+networks without a configured URL, this opts into trusting ChainList to
+supply endpoints. Use explicit URLs alone to restrict which hosts the
+runner can contact.
+
+By default the runner verifies account and storage proofs against the
+selected block. Use `--trust-fork-rpc` to read historical state directly from
+a trusted provider. This flag changes proof verification only.
+If the saved failures came from a trusted run, repeat the flag with
+`oksolc test --rerun-failed --trust-fork-rpc`. Without it, the replay stops
+before contacting the provider and leaves the failure history intact.
+Run `oksolc test` to start a new run with proof verification.
+The `oksolc test --fork` option selects EVM execution rules.
+
+Run `zig build native-test-smoke -Doptimize=fast` to check the runner.
+For the separate Anvil integration tests, use Git with SHA-256 support and
+run `sh build_support/checkout-okevm.sh` to create a pinned sibling checkout.
+The script refuses to overwrite an existing directory. In that checkout, run
+`zig build test-forks -Doksolc-bin=/absolute/path/to/oksolc` to test both RPC modes.
 
 ## Install project libraries
 
@@ -278,9 +499,19 @@ Build with `-Dbrowser=true` to include the web browser, which updates as you edi
 oksolc serve --browse
 ```
 
-Open `http://127.0.0.1:8080`. The browser provides source navigation, search,
-definition links, references, diagnostics, ABI, bytecode, and other compiler
-artifacts. Use `--port` to choose another port.
+Open the **private link** printed at startup. Both `serve --browse` and
+`browse` listen on `127.0.0.1:8080` by default. Use `--port` to choose another
+port. Each launch generates a new token. Anyone with the link and access
+to that loopback port can read the workspace and stored snapshots while
+the server is running. Keep the link and terminal logs private.
+
+The page removes the token from the address bar and keeps it in the tab's
+session storage for reloads. Open the newly printed link after restarting
+the server. API clients must send `Authorization: Bearer <token>` on every
+`/api/` request, using the value after `#token=` in the startup link.
+
+The browser provides source navigation, search, definition links,
+references, diagnostics, ABI, bytecode, and other compiler artifacts.
 
 By default, `serve` watches Solidity files in `src/` and their imported
 dependencies. It reads `remappings.txt` and recompiles when sources, used
@@ -328,21 +559,19 @@ containing that file or a `.git` marker, or the current directory if neither
 exists. Commands accepting `--base-path` use that path as the project root.
 
 User defaults live in `$XDG_CONFIG_HOME/oksolc/config.toml`, normally
-`~/.config/oksolc/config.toml`. Project settings override user defaults, with
-one exception: persistent compiler caching must be enabled in the user
-configuration, outside the repository:
-
-```toml
-cache = true
-```
+`~/.config/oksolc/config.toml`. Project settings override user defaults.
+A project cannot re-enable caching if the user has disabled it.
 
 Every compilation uses the incremental compiler. Long-running `serve` and
-`watch` sessions reuse work in memory; persistent caching allows reuse between
-processes. Each project’s cache is stored under
+`watch` sessions reuse work in memory. Persistent caching is on by default
+and allows reuse between processes. Each project’s cache is stored under
 `$XDG_CACHE_HOME/oksolc/projects-v2`, normally `~/.cache/oksolc/projects-v2`,
 and authenticated with a local key created in the user configuration directory.
+When those locations are unavailable or inside the checkout, compilation
+continues in memory. Cached test builds still execute the selected tests.
 
-Use `--no-cache` or set `cache = false` in `oksolc.toml` to disable persistence.
+Use `--no-cache` for one invocation or set `cache = false` in the user
+configuration or `oksolc.toml` to disable persistence.
 Browser snapshots are saved separately, so they remain available with caching
 off.
 
@@ -358,26 +587,81 @@ Cache limits can also be set in `oksolc.toml`. The defaults are:
 
 ```toml
 cache-max-entries = 102400
-cache-max-bytes = "16GiB"
+cache-max-bytes = "2GiB"
 cache-busy-timeout-ms = 250
+```
+
+### Source history in compiler sessions
+
+Compiler sessions remember removed Solidity source names so that restoring
+a file can recover its internal source ID. By default, a session retains up
+to 256 inactive names totaling at most 256 KiB. These limits apply to the
+history only. Projects with more active sources still compile.
+
+Before parsing, the compiler checks which known names are absent from the
+Standard JSON source list. If either limit would be exceeded, it rebuilds
+the frontend with dense IDs. A failed or incomplete revision leaves the
+previous frontend intact. Imports discovered through callbacks count as
+absent during this check, so large callback-based projects may rebuild
+more often.
+
+Zig callers can set `CompilerSession.Options.source_history_limits` with
+`max_entries` and `max_bytes`. Internal source IDs and node references are
+valid within one `session.statistics().frontend.source_id_epoch`. Look up
+IDs again when this value changes. Standard JSON output IDs still follow
+the current compilation's source order.
+
+### Arithmetic allocation
+
+Zig callers can set `CompilerSession.Options.arithmetic_allocator` or
+`StandardJsonDispatcher.arithmetic_allocator` for derived BigInt values.
+SQLite sessions accept the same setting through `Options.session`. The
+allocator must be thread-safe and remain valid until session destruction,
+including while retained frontend values are being released. The default
+is `std.heap.smp_allocator`. A low-level caller can use
+`solidity.libsolutil.big_int.ArithmeticScope.init(allocator)` and defer
+`scope.deinit()` to restore its previous thread binding.
+
+Parsing and formatting use their explicit allocators and report allocation
+failure. Arithmetic operations with infallible signatures panic on allocation
+failure. This also applies when embedding the compiler through the C ABI.
+
+### Yul name lifetimes
+
+Standard JSON compilation releases temporary Yul names after each request.
+Inline assembly names live with the cached Solidity syntax tree. This applies
+to the CLI, Zig compiler sessions and the C ABI.
+
+Zig code that calls the low-level Yul parser directly can give a group of
+trees its own name repository. Bind it on each thread that interns names
+and keep it alive until all users of those names have finished. Without a
+binding, low-level calls use the shared repository until reset.
+
+```zig
+const names = solidity.libyul.yul_string;
+var repository = try names.Repository.init(allocator);
+defer repository.deinit();
+const binding = names.activate(&repository);
+defer binding.deinit();
+// Parse, use and release the Yul trees in this scope.
 ```
 
 ## Development
 
-CI runs unit and ownership tests in Debug and compiler interface and output
-checks in ReleaseFast, in parallel. Debug retains runtime safety checks and
-avoids optimizing every unit-test binary. Run the same checks locally:
+CI runs unit and ownership tests in `debug` mode alongside compiler interface
+and output checks in `fast` mode. The unit tests keep runtime safety checks
+and avoid optimizing every test binary.
 
 ```sh
-zig build test-unit -Doptimize=Debug -Dbrowser=true
-zig build cli-smoke libsolc-c-smoke compatibility-check -Doptimize=ReleaseFast
+zig build test-unit -Doptimize=debug -Dbrowser=true
+zig build cli-smoke libsolc-c-smoke compatibility-check -Doptimize=fast
 zig build fmt-check
 zig build lint
 ```
 
-The separate fuzz workflow runs in ReleaseSafe. `zig build test` still runs
+The separate fuzz workflow runs in `safe` mode. `zig build test` still runs
 the combined suite, including compiler smoke tests, compatibility checks, and
-fuzz seeds; use `-Doptimize=ReleaseSafe` for a full optimized safety-check run.
+fuzz seeds. Use `-Doptimize=safe` for a full optimized safety-check run.
 
 CI validates workflow definitions with actionlint. Run the same check locally
 before changing the workflows:
@@ -391,7 +675,7 @@ unit-test executables. For browser changes, use:
 
 ```sh
 zig build typecheck-browser test-browser-types
-zig build browser-smoke test-cli test-browser-store -Dbrowser=true -Doptimize=ReleaseSafe
+zig build browser-smoke test-cli test-browser-store -Dbrowser=true -Doptimize=safe
 ```
 
 Compiler and CLI tests also work without the browser tools; omit `-Dbrowser=true`
@@ -424,7 +708,7 @@ compared byte-for-byte with a clean compilation of the same revision, including
 compiler errors and later recovery:
 
 ```sh
-zig build fuzz-incremental -Doptimize=ReleaseSafe --fuzz=250 -j2
+zig build fuzz-incremental -Doptimize=safe --fuzz=250 -j2
 ```
 
 The slower external campaign additionally compares each revision with a pinned
@@ -459,7 +743,7 @@ On failure it saves both the original history and a reduced reproducer under
 collecting distinct failures while skipping duplicate diagnostic signatures:
 
 ```sh
-zig build fuzz-reference -Doptimize=ReleaseSafe \
+zig build fuzz-reference -Doptimize=safe \
   -Dbenchmark-reference-solc=/path/to/solc-0.8.36 \
   -Dreference-fuzz-evm=/path/to/evmone \
   -Dreference-fuzz-session-mode=all \
@@ -487,14 +771,14 @@ and continues to use the reviewed frozen corpus.
 
 ## Benchmarks
 
-Run benchmarks on an otherwise idle machine with a native ReleaseFast build.
+Run benchmarks on an otherwise idle machine with a native `fast` build.
 Reports are written under `build/benchmarks`.
 
 The focused optimizer-cache checks and performance probes are available with:
 
 ```sh
-zig build test-optimizer-caches -Doptimize=Debug
-zig build benchmark-optimizer-caches -Doptimize=ReleaseFast
+zig build test-optimizer-caches -Doptimize=debug
+zig build benchmark-optimizer-caches -Doptimize=fast
 ```
 
 The probe takes one sample per case with no warmups. It compares the cached CSE
@@ -508,35 +792,35 @@ allocator metadata and bucket overhead. The default 8 MiB limit covers retained
 item and verbatim payload, with a separate 2,048-entry limit.
 
 To compile the CLI and benchmark executables together before timing, use
-`zig build build-benchmarks -Doptimize=ReleaseFast`. Zig schedules independent
+`zig build build-benchmarks -Doptimize=fast`. Zig schedules independent
 builds across the available cores; use `-jN` to set a concurrency limit.
 
 The local suite checks exact Standard JSON output against system `solc`, then
 times three contracts:
 
 ```sh
-zig build benchmark-local -Doptimize=ReleaseFast \
+zig build benchmark-local -Doptimize=fast \
   -Dbenchmark-reference-solc=solc -Dbenchmark-runs=3
 ```
 
 For focused compiler and optimizer workloads:
 
 ```sh
-zig build benchmark-zbench -Doptimize=ReleaseFast
+zig build benchmark-zbench -Doptimize=fast
 ```
 
 For incremental compilation, the synthetic edit traces check output
 compatibility and record cache metrics:
 
 ```sh
-zig build benchmark-incremental -Doptimize=ReleaseFast
+zig build benchmark-incremental -Doptimize=fast
 ```
 
 The external suite compares both compilers at Solidity 0.8.39 by default.
 Replay the imported Standard JSON requests without project downloads or Forge:
 
 ```sh
-zig build benchmark-external -Doptimize=ReleaseFast \
+zig build benchmark-external -Doptimize=fast \
   -Dbenchmark-reference-solc=solc -Dbenchmark-runs=3 -Dbenchmark-warmups=1 \
   -- --bundled-requests
 ```
@@ -550,7 +834,7 @@ Select projects with repeated `--project NAME` flags. For example, to compare
 only Pendle, including all its production contracts and imported dependencies:
 
 ```sh
-zig build benchmark-external -Doptimize=ReleaseFast \
+zig build benchmark-external -Doptimize=fast \
   -- --bundled-requests --project pendle-v2-2026-09-16
 ```
 
@@ -558,7 +842,7 @@ To download the pinned projects and capture fresh requests through Forge:
 
 ```sh
 test/benchmarks/external-setup.sh
-zig build benchmark-external -Doptimize=ReleaseFast
+zig build benchmark-external -Doptimize=fast
 ```
 
 Setup also accepts `--project NAME`. Project checkouts go in the ignored
@@ -567,7 +851,7 @@ are retained under `build/benchmarks/external/<project>/requests/`. To repeat
 the comparison using exactly those requests:
 
 ```sh
-zig build benchmark-external -Doptimize=ReleaseFast \
+zig build benchmark-external -Doptimize=fast \
   -- --reuse-captured-requests build/benchmarks/external
 ```
 
@@ -576,7 +860,7 @@ where per-project JSON reports and numeric summaries are written. The direct
 launcher accepts compiler paths and the measured run count:
 
 ```sh
-zig build build-cli -Doptimize=ReleaseFast
+zig build build-cli -Doptimize=fast
 test/benchmarks/external-compare.sh --bundled-requests \
   solc zig-out/bin/oksolc 3
 ```

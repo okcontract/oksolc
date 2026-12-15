@@ -80,10 +80,10 @@ jobs:
             zig-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.zigversion', 'build.zig.zon') }}-
 
       - name: Run bounded native and sanitizer fuzzing
-        run: zig build fuzz-parser fuzz-json fuzz-standard-json fuzz-json-adapter -Doptimize=ReleaseSafe -Dadapter-fuzz-runs="${ADAPTER_FUZZ_RUNS}" -Dadapter-fuzz-seed="${ADAPTER_FUZZ_SEED}" --fuzz="${FUZZ_ITERATIONS}" -j2 --summary all
+        run: zig build fuzz-parser fuzz-json fuzz-standard-json fuzz-json-adapter -Doptimize=safe -Dadapter-fuzz-runs="${ADAPTER_FUZZ_RUNS}" -Dadapter-fuzz-seed="${ADAPTER_FUZZ_SEED}" --fuzz="${FUZZ_ITERATIONS}" -j2 --summary all
 
       - name: Run stateful incremental differential fuzzing
-        run: zig build fuzz-incremental -Doptimize=ReleaseSafe --fuzz="${STATEFUL_FUZZ_ITERATIONS}" -j2 --summary all
+        run: zig build fuzz-incremental -Doptimize=safe --fuzz="${STATEFUL_FUZZ_ITERATIONS}" -j2 --summary all
 
       - name: Test external differential tooling
         run: zig build test-fuzz-tools --summary all
@@ -116,7 +116,7 @@ jobs:
 
       - name: Run pinned solc differential histories
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: zig build fuzz-reference -Doptimize=ReleaseSafe -Dbenchmark-reference-solc="$SOLC_REFERENCE" -Dreference-fuzz-runs="$REFERENCE_FUZZ_HISTORIES" -Dreference-fuzz-seed="$ADAPTER_FUZZ_SEED" -Dreference-fuzz-artifacts="$REFERENCE_FUZZ_ARTIFACTS" -Dreference-fuzz-evm="$EVMONE_REFERENCE" -Dreference-fuzz-session-mode=all -j2 --summary all
+        run: zig build fuzz-reference -Doptimize=safe -Dbenchmark-reference-solc="$SOLC_REFERENCE" -Dreference-fuzz-runs="$REFERENCE_FUZZ_HISTORIES" -Dreference-fuzz-seed="$ADAPTER_FUZZ_SEED" -Dreference-fuzz-artifacts="$REFERENCE_FUZZ_ARTIFACTS" -Dreference-fuzz-evm="$EVMONE_REFERENCE" -Dreference-fuzz-session-mode=all -j2 --summary all
 
       # Delete only after the fuzz command and sanitizer teardown both succeed.
       - name: Remove successful C fuzz checkpoint

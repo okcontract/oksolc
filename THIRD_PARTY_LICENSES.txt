@@ -53,21 +53,6 @@ for each component and the license text below apply to that component.
 * zlinter 0.17.x at 85e4417cabe720f36ceb34942293be0671dfe56e
   Copyright (c) 2025 zlinter contributors
 
-* zlinter 0.16.x at 8b10b45d33c684be4f869baf95a37c282e9db750 (legacy vendored snapshot)
-  Copyright (c) 2025 zlinter contributors
-
-* ZLS 0.16.0 at 494486203c3a48927f2383aa3d5ce5fca112186d
-  Copyright (c) ZLS contributors
-
-* known-folders at d6d03830968cca6b7b9f24fd97ee348346a6905d
-  Copyright (c) 2020 ziglibs
-
-* diffz 0.0.1 at b39fe07e7fdbcf56e43ba2890b9f484f16969f90
-  Copyright (c) 2023 diffz authors
-
-* lsp-kit 0.1.0 at b886a2b0d5cee85ecbcc3089b863f7517cc9ff7f
-  Copyright (c) 2022 zig-lsp-codegen contributors
-
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -85,6 +70,17 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+
+okevm engine
+------------
+
+The native Solidity test runner links okevm 0.1.0 from
+https://github.com/okcontract/okevm. Copyright 2026 OKcontract Pte. Ltd.
+The engine is licensed under the Apache License, Version 2.0. Its LICENSE,
+NOTICE and third_party directory include license texts and attributions for
+the engine and its bundled components. Builds with native tests install
+these notices in share/licenses/oksolc/okevm.
 
 
 Public-domain components

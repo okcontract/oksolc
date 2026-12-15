@@ -44,6 +44,49 @@ test "compiler sessions isolate Solidity version targets" {
     try std.testing.expect(std.mem.find(u8, rejected.bytes, "\"errorCode\":\"5333\"") != null);
 }
 
+test "changing native warning paths restores parser and semantic diagnostics in a shared session" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\{"language":"Solidity","sources":{"Dep.sol":{"content":"pragma solidity >=0.8.0; contract Dep { function f() external pure { uint unused; } }"}},"settings":{"viaIR":true,"outputSelection":{"*":{"*":["abi"]}}}}
+    ;
+    var session = solidity.CompilerSession.init(allocator);
+    defer session.deinit();
+    const muted: standard_json.NativeTestSelection = .{ .warning_paths = .{ .project_root = ".", .ignored = &.{"Dep.sol"} } };
+    for ([_]?standard_json.NativeTestSelection{ muted, .{}, muted, null }) |selection| {
+        var result = try session.compile(allocator, .{ .input = input, .native_test_selection = selection });
+        defer result.deinit();
+        const visible = selection == null or selection.?.warning_paths.ignored.len == 0;
+        try std.testing.expect(std.mem.find(u8, result.bytes, "\"severity\":\"error\"") == null);
+        for ([_][]const u8{ "\"errorCode\":\"1878\"", "\"errorCode\":\"2072\"" }) |code|
+            try std.testing.expectEqual(visible, std.mem.find(u8, result.bytes, code) != null);
+    }
+}
+
+test "ignoring a dependency restores parser warnings previously beyond the limit" {
+    const allocator = std.testing.allocator;
+    var input = std.Io.Writer.Allocating.init(allocator);
+    defer input.deinit();
+    try input.writer.writeAll(
+        \\{"language":"Solidity","settings":{"viaIR":true,"stopAfter":"parsing"},"sources":{
+    );
+    for (0..256) |i| try input.writer.print("\"lib/{d}.sol\":{{\"content\":\"pragma solidity >=0.8.0;\"}},", .{i});
+    try input.writer.writeAll(
+        \\"test/Last.sol":{"content":"pragma solidity >=0.8.0;"}}}
+    );
+    var session = solidity.CompilerSession.init(allocator);
+    defer session.deinit();
+    for ([_][]const []const u8{ &.{}, &.{"lib"} }) |ignored| {
+        var result = try session.compile(allocator, .{
+            .input = input.written(),
+            .native_test_selection = .{ .warning_paths = .{ .project_root = ".", .ignored = ignored } },
+        });
+        defer result.deinit();
+        try std.testing.expect(std.mem.find(u8, result.bytes, "\"severity\":\"error\"") == null);
+        try std.testing.expectEqual(ignored.len == 0, std.mem.find(u8, result.bytes, "\"errorCode\":\"4591\"") != null);
+        try std.testing.expectEqual(ignored.len != 0, std.mem.find(u8, result.bytes, "\"file\":\"test/Last.sol\"") != null);
+    }
+}
+
 test "external dispatch uses the selected Solidity release" {
     const input =
         \\{"language":"Solidity","sources":{"C.sol":{"content":"// SPDX-License-Identifier: UNLICENSED\npragma solidity >=0.8.36; contract C { function value() external pure returns (uint) { return 7; } }"}},"settings":{"viaIR":true,"outputSelection":{"*":{"*":["ir"]}}}}
@@ -1533,6 +1576,8 @@ const ProgressRecorder = struct {
     stages: [16]standard_json.ProgressStage = undefined,
     stage_count: usize = 0,
     saw_contract_a: bool = false,
+    syntax_updates: std.bit_set.Static(3) = .empty,
+    saw_type_check: bool = false,
     generating_completed: usize = 0,
     generating_total: usize = 0,
     generating_monotonic: bool = true,
@@ -1546,9 +1591,15 @@ const ProgressRecorder = struct {
         update: standard_json.ProgressUpdate,
     ) void {
         const self: *ProgressRecorder = @ptrCast(@alignCast(opaque_context.?));
-        if (self.stage_count < self.stages.len) {
+        if (self.stage_count < self.stages.len and (self.stage_count == 0 or self.stages[self.stage_count - 1] != update.stage)) {
             self.stages[self.stage_count] = update.stage;
             self.stage_count += 1;
+        }
+        if (update.stage == .analyzing_sources and update.estimated_total_items == 2) {
+            if (std.mem.eql(u8, update.item_name, "checking syntax and scopes") and update.completed_items <= 2)
+                self.syntax_updates.set(update.completed_items);
+            if (std.mem.eql(u8, update.item_name, "checking types") and update.completed_items == 2)
+                self.saw_type_check = true;
         }
         if (update.stage == .generating_contracts) {
             self.generating_monotonic = self.generating_monotonic and
@@ -1631,7 +1682,7 @@ test "Solidity compilation reports factual source and contract progress" {
     var dispatcher: libsolc.Dispatcher = .{};
     var output = try dispatcher.compiler().compile(std.testing.allocator, .{
         .input =
-        \\{"language":"Solidity","sources":{"A.sol":{"content":"contract A {}"}},"settings":{"viaIR":true,"outputSelection":{"*":{"*":["evm.bytecode.object"]}}}}
+        \\{"language":"Solidity","sources":{"A.sol":{"content":"contract A {}"},"B.sol":{"content":"contract B {}"}},"settings":{"viaIR":true,"outputSelection":{"*":{"*":["evm.bytecode.object"]}}}}
         ,
         .progress = recorder.reporter(),
     });
@@ -1641,6 +1692,8 @@ test "Solidity compilation reports factual source and contract progress" {
     try std.testing.expect(recorder.sawStage(.parsing_sources));
     try std.testing.expect(recorder.sawStage(.analyzing_sources));
     try std.testing.expect(recorder.sawStage(.generating_contracts));
+    try std.testing.expectEqual(@as(usize, 3), recorder.syntax_updates.count());
+    try std.testing.expect(recorder.saw_type_check);
     try std.testing.expect(recorder.saw_contract_a);
 }
 

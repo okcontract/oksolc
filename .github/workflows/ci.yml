@@ -26,6 +26,60 @@ jobs:
       - name: Validate GitHub Actions workflows
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
 
+  okevm:
+    name: Solidity tests with okevm (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: oksolc
+          persist-credentials: false
+
+      - name: Check out the pinned SHA-256 engine
+        working-directory: oksolc
+        run: sh build_support/checkout-okevm.sh
+
+      - name: Read the compiler toolchain version
+        id: toolchain
+        run: echo "zig=$(cat oksolc/.zigversion)" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.toolchain.outputs.zig }}
+          use-cache: false
+
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: v1.10.1
+          cache: false
+
+      - name: Build and check the engine-enabled release
+        working-directory: oksolc
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/oksolc-cache
+          XDG_CONFIG_HOME: ${{ runner.temp }}/oksolc-config
+        run: |
+          zig build install version-smoke native-test-smoke -Doptimize=fast -j2 --summary all
+          python3 test/zig/cli/release_smoke.py
+
+      - name: Verify the pinned host fixture with Forge
+        working-directory: okevm/tests/oksolc/project
+        run: |
+          forge test --offline --via-ir --optimize --match-contract HostSuite \
+            --no-cache --out "$RUNNER_TEMP/host-suite-out" \
+            --use "$GITHUB_WORKSPACE/oksolc/zig-out/bin/oksolc"
+
+      - name: Run Solidity and local Anvil fork suites
+        working-directory: okevm
+        run: |
+          zig build oksolc-test test-forks -Doptimize=fast -j2 --summary all \
+            "-Doksolc-bin=$GITHUB_WORKSPACE/oksolc/zig-out/bin/oksolc"
+
   test:
     name: Tests (${{ matrix.suite }})
     runs-on: ${{ matrix.runner }}
@@ -34,16 +88,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Debug keeps safety checks without optimizing every unit-test binary.
+          # The debug mode keeps safety checks without optimizing every unit-test binary.
           - suite: unit
             runner: ubuntu-latest
-            optimize: Debug
+            optimize: debug
             targets: test-unit
             browser: true
           # Exercise the production compiler separately, in parallel.
           - suite: compiler
             runner: ubuntu-24.04
-            optimize: ReleaseFast
+            optimize: fast
             targets: build-cli cli-smoke libsolc-c-smoke compatibility-check
             browser: false
     steps:

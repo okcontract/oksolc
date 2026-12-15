@@ -6,10 +6,21 @@
 const std = @import("std");
 const JSON = @import("solidity").libsolutil.json;
 
+pub const MetadataHash = @import("solidity").libsolidity.@"interface/compiler_stack".MetadataHash;
+
 pub const Options = struct {
     ast: bool = false,
-    /// Borrowed remappings.txt contents. Solidity validates each nonempty line.
+    /// Borrowed newline-separated remappings. Solidity validates each nonempty line.
     remappings: ?[]const u8 = null,
+    /// The compiler selects test artifacts from the analyzed source graph.
+    native_tests: bool = false,
+    /// Include ABI and metadata for every imported invariant handler.
+    native_test_catalog: bool = false,
+    test_artifact: ?struct { source: []const u8, name: []const u8 } = null,
+    evm_version: ?[]const u8 = null,
+    optimizer_runs: u32 = 200,
+    metadata_hash: ?MetadataHash = null,
+    cbor_metadata: ?bool = null,
 };
 
 pub fn readRemappingsAlloc(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !?[]u8 {
@@ -174,15 +185,27 @@ pub fn buildAlloc(
 
     var optimizer: std.json.Value = .{ .object = .empty };
     try optimizer.object.put(arena, "enabled", .{ .bool = true });
-    try optimizer.object.put(arena, "runs", .{ .integer = 200 });
+    try optimizer.object.put(arena, "runs", .{ .integer = options.optimizer_runs });
 
     var artifacts = std.json.Array.init(arena);
-    for ([_][]const u8{
+    const compile_artifacts = [_][]const u8{
         "abi",
         "evm.bytecode.object",
         "evm.deployedBytecode.object",
         "metadata",
-    }) |artifact|
+    };
+    const catalog_artifacts = [_][]const u8{ "abi", "evm.methodIdentifiers", "metadata" };
+    const code_artifacts = [_][]const u8{
+        "evm.bytecode.object",         "evm.deployedBytecode.object",
+        "evm.bytecode.linkReferences", "evm.deployedBytecode.linkReferences",
+    };
+    const artifacts_to_emit: []const []const u8 = if (options.test_artifact != null)
+        &code_artifacts
+    else if (options.native_test_catalog)
+        &catalog_artifacts
+    else
+        &compile_artifacts;
+    for (artifacts_to_emit) |artifact|
         try artifacts.append(.{ .string = artifact });
     // Source inspection needs compiler-owned identities and documentation.
     // Keep the small compile-only selection unchanged when no AST is requested.
@@ -195,19 +218,31 @@ pub fn buildAlloc(
         "devdoc",
     }) |artifact| try artifacts.append(.{ .string = artifact });
     var contract_selection: std.json.Value = .{ .object = .empty };
-    try contract_selection.object.put(arena, "*", .{ .array = artifacts });
+    try contract_selection.object.put(arena, if (options.test_artifact) |target| target.name else "*", .{ .array = artifacts });
     if (ast) {
         var source_artifacts = std.json.Array.init(arena);
         try source_artifacts.append(.{ .string = "ast" });
         try contract_selection.object.put(arena, "", .{ .array = source_artifacts });
     }
     var output_selection: std.json.Value = .{ .object = .empty };
-    try output_selection.object.put(arena, "*", contract_selection);
+    if (options.test_artifact) |target| {
+        try output_selection.object.put(arena, target.source, contract_selection);
+    } else if (!options.native_tests) {
+        try output_selection.object.put(arena, "*", contract_selection);
+    }
 
     var settings: std.json.Value = .{ .object = .empty };
     try settings.object.put(arena, "optimizer", optimizer);
     try settings.object.put(arena, "outputSelection", output_selection);
     try settings.object.put(arena, "viaIR", .{ .bool = true });
+    if (options.metadata_hash != null or options.cbor_metadata != null) {
+        var metadata: std.json.Value = .{ .object = .empty };
+        if (options.metadata_hash) |hash| try metadata.object.put(arena, "bytecodeHash", .{ .string = hash.name() });
+        if (options.cbor_metadata) |append| try metadata.object.put(arena, "appendCBOR", .{ .bool = append });
+        try settings.object.put(arena, "metadata", metadata);
+    }
+    if (options.evm_version) |version|
+        try settings.object.put(arena, "evmVersion", .{ .string = version });
     if (remapping_text) |contents| {
         var remappings = std.json.Array.init(arena);
         var lines = RemappingLines.init(contents);

@@ -311,6 +311,10 @@ fn abiCString(allocation: AbiAllocation) []const u8 {
 }
 
 pub const Dispatcher = struct {
+    /// Used by derived BigInt values on the caller and joined backend workers.
+    /// Must be thread-safe and outlive any retained frontend state. Infallible
+    /// arithmetic panics on exhaustion. Parsing and formatting are fallible.
+    arithmetic_allocator: std.mem.Allocator = std.heap.smp_allocator,
     optimizer_profiler: ?*Profiler = null,
 
     pub fn compiler(self: *Dispatcher) common.standard_json.Compiler {
@@ -364,6 +368,8 @@ pub const Dispatcher = struct {
         shared_frontend_state: ?*FrontendRevisionState,
         request_key: ?ArtifactKey,
     ) common.standard_json.CompileError!common.standard_json.Output {
+        const arithmetic = @import("big_int").ArithmeticScope.init(self.arithmetic_allocator);
+        defer arithmetic.deinit();
         var callback_state: CallbackState = .{
             .allocator = allocator,
             .loader = request.source_loader,
@@ -482,9 +488,11 @@ pub const Dispatcher = struct {
                 self.optimizer_profiler,
                 request.progress,
                 request.io,
+                request.worker_limit,
                 object_optimizer,
                 backend_cache,
                 &revision,
+                request.native_test_selection,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.YulAstAssertion => return ownedOutput(allocator, responses.yul_ast_assertion),
@@ -520,7 +528,8 @@ fn compilerReadCallback(
             false,
             "File not supplied initially.",
         );
-    const result = loader.read(allocator, kind, data) catch |err| switch (err) {
+    var lookup_root: ?[]const u8 = null;
+    const result = loader.readWithRoot(allocator, kind, data, &lookup_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidPath => return ReadFile.ReadCallback.Result.init(
             allocator,
@@ -535,11 +544,11 @@ fn compilerReadCallback(
     };
     defer result.deinit(allocator);
     return switch (result) {
-        .contents => |contents| ReadFile.ReadCallback.Result.init(
-            allocator,
-            true,
-            contents,
-        ),
+        .contents => |contents| success: {
+            var response = try ReadFile.ReadCallback.Result.init(allocator, true, contents);
+            response.lookup_root = lookup_root;
+            break :success response;
+        },
         .failure => |message| ReadFile.ReadCallback.Result.init(
             allocator,
             false,
@@ -719,6 +728,51 @@ test "libsolc C ABI transfers callback and output ownership" {
     ) != null);
     try std.testing.expectEqualStrings(Version.VersionString, std.mem.span(solidity_version()));
     try std.testing.expect(std.mem.span(solidity_license()).len > 30_000);
+}
+
+test "C compiler requests keep Yul names out of shared storage with a live session" {
+    const valid =
+        \\{"language":"Yul","sources":{"A.yul":{"content":"{ let localValue := 7 mstore(0, localValue) return(0, 32) }"}},"settings":{"optimizer":{"enabled":true},"outputSelection":{"*":{"*":["evm.bytecode.object"]}}}}
+    ;
+    const invalid =
+        \\{"language":"Yul","sources":{"A.yul":{"content":"{ let incompleteValue := }"}},"settings":{}}
+    ;
+    const session = solidity_session_create() orelse return error.OutOfMemory;
+    defer solidity_session_destroy(session);
+    const before = YulString.sharedEntryCountForTesting();
+    inline for (.{ valid, invalid }, .{ "\"bytecode\"", "\"ParserError\"" }) |input, expected| {
+        const direct = solidity_compile(input, null, null) orelse return error.OutOfMemory;
+        defer solidity_free(direct);
+        try std.testing.expect(std.mem.find(u8, std.mem.span(direct), expected) != null);
+        try std.testing.expectEqual(before, YulString.sharedEntryCountForTesting());
+        const cached = solidity_session_compile(session, input, null, null) orelse return error.OutOfMemory;
+        defer solidity_free(cached);
+        try std.testing.expectEqualStrings(std.mem.span(direct), std.mem.span(cached));
+        try std.testing.expectEqual(before, YulString.sharedEntryCountForTesting());
+    }
+}
+
+test "inline assembly names survive syntax reuse and stay local to parallel compilation" {
+    const source =
+        \\{"language":"Solidity","sources":{"A.sol":{"content":"contract A { function f() external pure returns (uint r) { assembly { let localValue := 7 r := localValue } } } contract B is A {}"}},"settings":{"viaIR":true,"optimizer":{"enabled":true},"outputSelection":{"*":{"*":
+    ;
+    const first = source ++ "[\"abi\"]}}}}";
+    const next = source ++ "[\"evm.bytecode.object\"]}}}}";
+    const before = YulString.sharedEntryCountForTesting();
+    var session = CompilerSession.init(std.testing.allocator);
+    defer session.deinit();
+    var analysis = try session.compile(std.testing.allocator, .{ .input = first });
+    defer analysis.deinit();
+    try std.testing.expect(std.mem.find(u8, analysis.bytes, "\"abi\"") != null);
+    var compiled = try session.compile(std.testing.allocator, .{ .input = next, .io = std.testing.io });
+    defer compiled.deinit();
+    try std.testing.expectEqual(1, session.statistics().frontend.reused_syntax_sources);
+    try std.testing.expect(std.mem.find(u8, compiled.bytes, "\"bytecode\"") != null);
+    var dispatcher: Dispatcher = .{};
+    var clean = try dispatcher.compiler().compile(std.testing.allocator, .{ .input = next });
+    defer clean.deinit();
+    try common.standard_json.compareExact(clean.bytes, compiled.bytes);
+    try std.testing.expectEqual(before, YulString.sharedEntryCountForTesting());
 }
 
 fn testSourceEnvelopeAlloc(

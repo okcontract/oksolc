@@ -65,7 +65,7 @@ def main():
         (config / 'config.toml').unlink()
         request = json.dumps({
             'language': 'Solidity',
-            'sources': {'C.sol': {'content': '// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.39; contract C {}'}},
+            'sources': {'C.sol': {'content': '// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.39; contract C {} contract D {} contract E {}'}},
             'settings': {'viaIR': True, 'outputSelection': {'*': {'*': ['evm.bytecode.object']}}},
         })
         selected = command('--standard-json', '--no-cache', '--solc-version', '0.8.39',
@@ -73,8 +73,20 @@ def main():
         assert command('--standard-json', '--no-cache', input_text=request) == selected
         compiled = json.loads(selected)
         assert compiled['contracts']['C.sol']['C']['evm']['bytecode']['object']
+        # Forge passes both paths even when the project has no lib directory.
+        project = root.resolve()
+        missing = project / 'lib'
+        forge_args = ('--allow-paths', f'{project},{missing}', '--base-path', str(project), '--standard-json')
+        assert command(*forge_args, '--no-cache', input_text=request) == selected
+        assert not missing.exists()
+        command(*forge_args, '--include-path', str(missing), '--no-cache', input_text=request, success=False)
+        command('--standard-json', '--base-path', str(missing), '--no-cache', input_text=request, success=False)
         assert command('standard-json', '--no-cache', '--solc-version', '0.8.39',
                        '--parallel', '--jobs', '6', '-', input_text=request) == selected
+        for args in (('--jobs', '1'), ('--adaptive',), ('--adaptive', '--jobs', '3')):
+            assert command('standard-json', '--no-cache', *args, '-', input_text=request) == selected
+        (root / 'oksolc.toml').write_text('adaptive = true\njobs = 4\n')
+        assert command(*forge_args, '--no-cache', input_text=request) == selected
 
 
 if __name__ == '__main__':

@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.0 - 2026-12-14
+
+The default Solidity compatibility target remains `0.8.39`.
+
+### Added
+
+- Run Solidity unit tests, fuzz tests and invariant campaigns with `oksolc test`
+  and [okevm](https://github.com/okcontract/okevm). The runner reads Foundry
+  profiles and supports test filters, JSON reports and rerunning failures.
+- Fork RPC state at a pinned block with account and storage proofs by default.
+  Allow exact URLs with `--allow-fork-rpc` or explicit `--test-env` assignments
+  to names ending in `_RPC` or `_RPC_URL`.
+  Use `--trust-fork-rpc` when a trusted endpoint does not serve proofs.
+- Use `--adaptive` or `adaptive = true` to adjust compiler and native test
+  concurrency to CPU and memory availability, up to eight jobs.
+- Include native tests in the default CLI and Homebrew builds. Zig fetches
+  the pinned engine automatically. Use `-Dlocal-okevm=true` for a sibling
+  `../okevm` checkout or `-Dokevm=false` for a compiler-only build.
+
+### Changed
+
+- Compile and run native tests with up to two jobs by default. Use
+  `--jobs 1` or `parallel = false` to run serially.
+- Enable persistent compiler caching by default with a 2 GiB logical limit
+  per project. Honor `--no-cache` and user or project `cache = false`.
+- Escape control characters in compiler progress labels and remapping
+  diagnostics from `oksolc install`.
+- Bound canonical JSON object sorting to O(n log n) key comparisons while
+  preserving bytewise key order in compact and pretty output.
+- Reject symlinked parent directories for compiler and watch output,
+  optimizer profiles and browser databases.
+- Require a fresh browser access token for each launch. Open the private
+  link printed by `oksolc browse` or `oksolc serve --browse`.
+- Bound historical source names in long-lived compiler sessions. A fresh
+  frontend replaces the previous one when the history budget is exceeded.
+- Release temporary Yul identifiers after each Standard JSON request.
+  Cached inline assembly keeps its identifiers with the Solidity syntax tree.
+- Strip debug information from release builds of `oksolc` and `libsolc` by
+  default. Use `-Dstrip=false` to retain it.
+- Remove obsolete vendored Zig 0.16 linting dependencies. The lint step uses
+  the Zig 0.17 package pinned in `build.zig.zon`.
+
 ## 0.2.5 - 2026-11-21
 
 The default Solidity compatibility target is `0.8.39`.

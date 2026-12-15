@@ -29,7 +29,7 @@ const AuthenticationTag = [HmacSha256.mac_length]u8;
 
 pub const default_limits: ArtifactStoreModule.CacheLimits = .{
     .max_entries = 100 * 1024,
-    .max_bytes = 16 * 1024 * 1024 * 1024,
+    .max_bytes = 2 * 1024 * 1024 * 1024,
 };
 
 pub const Options = struct {

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OKcontract Pte. Ltd.
 
 import { errorMessage, isObject } from './decode.ts';
-import type { UI } from './ui.ts';
+import { downloadBlob, type UI } from './ui.ts';
 
 type RecordValue = Record<string, unknown>;
 interface Documentation { user?: RecordValue[]; dev?: RecordValue[] }
@@ -68,12 +68,7 @@ export function createArtifactBrowser({ element, button, jsonTree }: Pick<UI, 'e
     }, 'button');
   }
   function download(label: string, text: string, filename: string, mime = 'text/plain') {
-    return button(label, () => {
-      const url = URL.createObjectURL(new Blob([text], { type: mime }));
-      const link = element('a'); link.href = url; link.download = filename;
-      document.body.append(link); link.click(); link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }, 'button');
+    return button(label, () => downloadBlob(new Blob([text], { type: mime }), filename), 'button');
   }
   function parameterList(values: RecordValue[], label: string, docs?: unknown, returns = false): HTMLElement {
     const section = element('section', 'abi-parameters');

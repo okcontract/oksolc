@@ -138,6 +138,8 @@ class LauncherTests(unittest.TestCase):
                                  {"system-solc-via-ir", "zig-via-ir"})
                 zig_command = report["configuration"]["zig_command"]
                 self.assertIn("--no-cache", zig_command)
+                self.assertEqual(zig_command[zig_command.index("--jobs") + 1], "1")
+                self.assertEqual(report["configuration"]["zig_jobs"], 1)
                 self.assertEqual(zig_command[zig_command.index("--solc-version") + 1], version)
                 self.assertEqual(report["provenance"]["requests"][0]["sha256"],
                                  hashlib.sha256(request).hexdigest())

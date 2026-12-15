@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{.{ .name = "c", .module = translated.mod }},
     });
     module.addAnonymousImport("identity", .{ .root_source_file = identity.file });
-    CompilerNative.link(b, module, b.path("src/yyjson"), identity.file, &.{});
+    CompilerNative.link(b, &.{module}, b.path("src/yyjson"), identity.file, &.{});
     const native_adapter = module.link_objects.items[0].other_step;
     const mutate_native = b.addSystemCommand(&.{"python3"});
     mutate_native.addFileArg2(b.path("mutate.py"), .{});

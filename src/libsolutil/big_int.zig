@@ -10,10 +10,10 @@
 //! owner must be paired with `deinit`. A moved-from value may only be
 //! deinitialized or replaced.
 //!
-//! Parsed immutable values may use their caller's allocator. Derived values
-//! use `std.heap.smp_allocator` so arithmetic remains safe when compiler work
-//! is distributed across threads. Allocation failure in an operation that was
-//! historically infallible under GMP retains the same process-fatal policy.
+//! Parsing and formatting use the allocator supplied to each call. Arithmetic
+//! uses the allocator selected by the dispatcher or an explicit ArithmeticScope.
+//! Operations returning a plain value panic on allocation failure. The allocator
+//! must outlive all derived values, including clones retained by the frontend.
 
 const std = @import("std");
 
@@ -21,7 +21,29 @@ const Native = std.math.big.int.Managed;
 const NativeConst = std.math.big.int.Const;
 const Limb = std.math.big.Limb;
 const limb_bits = @bitSizeOf(Limb);
-const derived_allocator = std.heap.smp_allocator;
+
+/// Bind the owner's allocator on each participating thread. Nested compiler
+/// calls restore the previous binding. Managed integers remember the allocator
+/// that owns their limbs, so destruction does not require an active binding.
+pub const ArithmeticScope = struct {
+    previous: std.mem.Allocator,
+
+    threadlocal var current: std.mem.Allocator = std.heap.smp_allocator;
+
+    pub fn capture() std.mem.Allocator {
+        return current;
+    }
+
+    pub fn init(allocator: std.mem.Allocator) ArithmeticScope {
+        const previous = current;
+        current = allocator;
+        return .{ .previous = previous };
+    }
+
+    pub fn deinit(self: ArithmeticScope) void {
+        current = self.previous;
+    }
+};
 
 pub const ParseError = std.mem.Allocator.Error || error{
     InvalidBase,
@@ -61,12 +83,12 @@ pub const BigInt = struct {
     }
 
     fn initSet(value: anytype) Self {
-        const raw = Native.initSet(derived_allocator, value) catch outOfMemory();
+        const raw = Native.initSet(ArithmeticScope.capture(), value) catch outOfMemory();
         return .{ .raw = raw };
     }
 
     pub fn init() Self {
-        return initWithAllocator(derived_allocator) catch outOfMemory();
+        return initWithAllocator(ArithmeticScope.capture()) catch outOfMemory();
     }
 
     pub fn initUnsigned(value: u64) Self {
@@ -189,7 +211,7 @@ pub const BigInt = struct {
     }
 
     pub fn clone(self: *const Self) Self {
-        const raw = self.raw.cloneWithDifferentAllocator(derived_allocator) catch outOfMemory();
+        const raw = self.raw.cloneWithDifferentAllocator(ArithmeticScope.capture()) catch outOfMemory();
         return .{ .raw = raw };
     }
 
@@ -273,24 +295,21 @@ pub const BigInt = struct {
         const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         var reversed: std.ArrayList(u8) = .empty;
         defer reversed.deinit(allocator);
-        var value = self.absolute();
+        var value = try self.raw.cloneWithDifferentAllocator(allocator);
         defer value.deinit();
-        var divisor = initUnsigned(base);
+        value.abs();
+        var divisor = try Native.initSet(allocator, base);
         defer divisor.deinit();
-        var quotient_value = init();
+        var quotient_value = try Native.init(allocator);
         defer quotient_value.deinit();
-        var remainder_value = init();
+        var remainder_value = try Native.init(allocator);
         defer remainder_value.deinit();
 
-        while (!value.isZero()) {
-            quotient_value.raw.divTrunc(
-                &remainder_value.raw,
-                &value.raw,
-                &divisor.raw,
-            ) catch outOfMemory();
-            const digit = remainder_value.raw.toInt(u8) catch unreachable; // zlinter-disable-current-line no_swallow_error - remainder is strictly smaller than the validated radix
+        while (!value.toConst().eqlZero()) {
+            try quotient_value.divTrunc(&remainder_value, &value, &divisor);
+            const digit = remainder_value.toInt(u8) catch unreachable; // zlinter-disable-current-line no_swallow_error - remainder is strictly smaller than the validated radix
             try reversed.append(allocator, alphabet[digit]);
-            value.raw.swap(&quotient_value.raw);
+            value.swap(&quotient_value);
         }
         if (self.isNegative()) try reversed.append(allocator, '-');
         std.mem.reverse(u8, reversed.items);
@@ -473,6 +492,43 @@ pub const BigInt = struct {
         return result;
     }
 };
+
+test "native BigInt arithmetic respects nested allocator scopes" {
+    var outer = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var inner = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    {
+        const scope = ArithmeticScope.init(outer.allocator());
+        defer scope.deinit();
+        var left = BigInt.initUnsigned(21);
+        defer left.deinit();
+        var right = blk: {
+            const nested = ArithmeticScope.init(inner.allocator());
+            defer nested.deinit();
+            break :blk left.clone();
+        };
+        defer right.deinit();
+        const before = outer.allocations;
+        var sum = BigInt.add(&left, &right);
+        defer sum.deinit();
+        try std.testing.expectEqual(std.math.Order.eq, sum.compareUnsigned(42));
+        try std.testing.expect(outer.allocations > before);
+        try std.testing.expect(inner.allocations > 0);
+    }
+    try std.testing.expectEqual(outer.allocated_bytes, outer.freed_bytes);
+    try std.testing.expectEqual(inner.allocated_bytes, inner.freed_bytes);
+}
+
+test "native BigInt base 62 formatting releases scratch on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var number = try BigInt.parse(allocator, "-Zz1234AB", 62);
+            defer number.deinit();
+            const bytes = try number.toStringAlloc(allocator, 62);
+            defer allocator.free(bytes);
+            try std.testing.expectEqualStrings("-Zz1234AB", bytes);
+        }
+    }.run, .{});
+}
 
 test "native BigInt owns, clones, transfers, and formats explicitly" {
     var value = try BigInt.parse(

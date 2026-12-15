@@ -8,7 +8,7 @@ const tags = {
   'menu-toggle': 'button',
   'compilation': 'select',
   'older': 'button',
-  'download-output': 'a',
+  'download-output': 'button',
   'navigation': 'aside',
   'file-count': 'span',
   'search': 'input',
@@ -37,7 +37,7 @@ const tags = {
   'line-jump-close': 'button',
   'line-number': 'input',
   'line-range': 'span',
-  'download-request': 'a',
+  'download-request': 'button',
   'timestamp': 'span',
   'details': 'div',
   'toast': 'div',
@@ -58,6 +58,12 @@ export function button(text: string, action: (control: HTMLButtonElement) => unk
   const node = element('button', className, text);
   node.addEventListener('click', () => { action(node); });
   return node;
+}
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = element('a'); link.href = url; link.download = filename;
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 const statuses = new Set(['error', 'warning']);
 export function badge<K extends 'span' | 'button' = 'span'>(text: unknown, status: string | null | undefined, tag?: K): HTMLElementTagNameMap[K | 'span'] {

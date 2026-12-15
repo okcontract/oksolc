@@ -4,14 +4,15 @@
 const std = @import("std");
 
 /// Share native objects across compiler artifacts and build them alongside C
-/// translation. Each source is a build job, subject to the caller's -j limit.
+/// translation. The first module supplies the target, optimization and strip settings.
 pub fn link(
     b: *std.Build,
-    compiler: *std.Build.Module,
+    modules: []const *std.Build.Module,
     yyjson_source: std.Build.LazyPath,
     identity: std.Build.LazyPath,
     extra_flags: []const []const u8,
 ) void {
+    const compiler = modules[0];
     const sources = [_]struct {
         name: []const u8,
         file: std.Build.LazyPath,
@@ -47,6 +48,7 @@ pub fn link(
         const module = b.createModule(.{
             .target = compiler.resolved_target,
             .optimize = compiler.optimize,
+            .strip = compiler.strip,
             .link_libc = true,
             // The same object also links into the shared libsolc library.
             .pic = true,
@@ -61,6 +63,6 @@ pub fn link(
         const object = b.addObject(.{ .name = source.name, .root_module = module });
         // Hash before C reads working-tree inputs, just as for translation.
         identity.addStepDependencies(&object.step);
-        compiler.addObject(object);
+        for (modules) |destination| destination.addObject(object);
     }
 }

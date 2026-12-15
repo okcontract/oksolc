@@ -34,13 +34,14 @@ class AlternatingTests(unittest.TestCase):
         self.output = {"contracts": {"A.sol": {"A": {"abi": []}}}}
         self.counter = self.root / "invocations"
 
-    def compiler(self, raw, name="compiler", exit_code=0):
+    def compiler(self, raw, name="compiler", exit_code=0, jobs=1):
         binary = self.root / name
         binary.write_text(
             f"#!{sys.executable}\n"
             f"# {name}\n"
             "import json, os, pathlib, sys\n"
             "assert '--no-cache' in sys.argv\n"
+            f"assert sys.argv[sys.argv.index('--jobs') + 1] == '{jobs}'\n"
             "assert pathlib.Path(os.environ['XDG_CONFIG_HOME']).parent.resolve() == pathlib.Path.cwd()\n"
             "assert json.load(sys.stdin)['language'] == 'Solidity'\n"
             f"with open({str(self.counter)!r}, 'a') as log: log.write('run\\n')\n"
@@ -54,7 +55,7 @@ class AlternatingTests(unittest.TestCase):
     def test_validates_one_measured_invocation_and_records_digest(self):
         self.output["errors"] = [{"severity": "warning", "message": "warning"}]
         raw = json.dumps(self.output)
-        sample = alternating.run_compiler(self.compiler(raw), self.request, 2)
+        sample = alternating.run_compiler(self.compiler(raw, jobs=2), self.request, 2)
         self.assertEqual(self.counter.read_text(), "run\n")
         self.assertEqual(sample["output_sha256"], hashlib.sha256(raw.encode()).hexdigest())
         self.assertEqual(sample["artifact_manifest"], [("A.sol", "A", "abi")])

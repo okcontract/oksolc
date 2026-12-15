@@ -230,6 +230,22 @@ pub fn jsonPrintAlloc(
     return output.toOwnedSlice(allocator);
 }
 
+/// Caller owns the indices. Object keys are unique, so an unstable sort
+/// preserves canonical byte order with O(n log n) worst-case comparisons.
+pub fn sortedObjectIndices(
+    allocator: std.mem.Allocator,
+    object: *const std.json.ObjectMap,
+) std.mem.Allocator.Error![]usize {
+    const indices = try allocator.alloc(usize, object.count());
+    for (indices, 0..) |*slot, index| slot.* = index;
+    std.mem.sortUnstable(usize, indices, object.keys(), struct {
+        fn lessThan(keys: []const []const u8, left: usize, right: usize) bool {
+            return std.mem.order(u8, keys[left], keys[right]) == .lt;
+        }
+    }.lessThan);
+    return indices;
+}
+
 fn appendValue(
     allocator: std.mem.Allocator,
     output: *std.ArrayList(u8),
@@ -265,24 +281,9 @@ fn appendValue(
         .object => |object| {
             try output.append(allocator, '{');
             if (object.count() != 0) {
-                const indices = try allocator.alloc(usize, object.count());
+                const indices = try sortedObjectIndices(allocator, &object);
                 defer allocator.free(indices);
-                for (indices, 0..) |*slot, index| slot.* = index;
                 const keys = object.keys();
-                for (1..indices.len) |index| {
-                    const selected = indices[index];
-                    var position = index;
-                    while (position != 0 and std.mem.order(
-                        u8,
-                        keys[selected],
-                        keys[indices[position - 1]],
-                    ) == .lt) {
-                        indices[position] = indices[position - 1];
-                        position -= 1;
-                    }
-                    indices[position] = selected;
-                }
-
                 for (indices, 0..) |object_index, output_index| {
                     if (output_index != 0) try output.append(allocator, ',');
                     if (format.format == .pretty) {
@@ -548,6 +549,33 @@ test "printing sorts keys, escapes Unicode, and honors arbitrary indentation" {
             "}",
         pretty,
     );
+}
+
+test "printing wide objects preserves key-value pairs and leaves insertion order intact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var ordered: Json = .{ .object = .empty };
+    var reversed: Json = .{ .object = .empty };
+    const count = 1024;
+    for (0..count) |i| {
+        const key = try allocator.print("shared_prefix_for_canonical_order_{d:0>4}", .{i});
+        try ordered.object.put(allocator, key, .{ .integer = @intCast(i) });
+    }
+    for (0..count) |i| {
+        const index = count - 1 - i;
+        try reversed.object.put(allocator, ordered.object.keys()[index], ordered.object.values()[index]);
+    }
+    for ([_]JsonFormat.Format{ .compact, .pretty }) |format| {
+        // The standard writer emits map entries in their original order.
+        const expected = try std.json.Stringify.valueAlloc(allocator, ordered, .{
+            .whitespace = if (format == .pretty) .indent_2 else .minified,
+        });
+        const actual = try jsonPrintAlloc(allocator, &reversed, .{ .format = format });
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    for (reversed.object.keys(), 0..) |key, i|
+        try std.testing.expectEqualStrings(ordered.object.keys()[count - 1 - i], key);
 }
 
 test "printing final newline retains canonical bytes across allocation failures" {

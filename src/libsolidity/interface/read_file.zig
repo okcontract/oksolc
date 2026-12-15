@@ -25,6 +25,8 @@ pub const ReadCallback = struct {
         allocator: std.mem.Allocator,
         success: bool,
         response_or_error_message: []u8,
+        /// Optional directory borrowed from the filesystem loader for this read.
+        lookup_root: ?[]const u8 = null,
 
         pub fn init(
             allocator: std.mem.Allocator,

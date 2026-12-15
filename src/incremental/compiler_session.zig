@@ -51,6 +51,11 @@ pub const SessionStatistics = struct {
 /// different session remain supported.
 pub const CompilerSession = struct {
     pub const Options = struct {
+        /// Thread-safe backing for derived BigInt values. Must outlive the
+        /// session. Infallible arithmetic panics if this allocator is exhausted.
+        arithmetic_allocator: std.mem.Allocator = std.heap.smp_allocator,
+        source_history_limits: ArtifactStoreModule.CacheLimits =
+            FrontendRevisionState.default_source_history_limits,
         response_cache_limits: ArtifactStoreModule.CacheLimits =
             ArtifactStoreModule.default_memory_limits,
         optimizer_cache_limits: ArtifactStoreModule.CacheLimits =
@@ -106,6 +111,7 @@ pub const CompilerSession = struct {
     ) CompilerSession {
         return .{
             .compiler_fingerprint = compiler_fingerprint,
+            .dispatcher = .{ .arithmetic_allocator = options.arithmetic_allocator },
             .memory_store = MemoryArtifactStore.initWithLimits(
                 allocator,
                 options.response_cache_limits,
@@ -120,7 +126,7 @@ pub const CompilerSession = struct {
                 compiler_fingerprint,
                 options.backend_cache_limits,
             ),
-            .frontend_state = FrontendRevisionState.init(allocator),
+            .frontend_state = FrontendRevisionState.initWithLimits(allocator, options.source_history_limits),
         };
     }
 
@@ -147,6 +153,7 @@ pub const CompilerSession = struct {
             return error.UnidentifiedCompilerBuild;
         return .{
             .compiler_fingerprint = compiler_fingerprint,
+            .dispatcher = .{ .arithmetic_allocator = options.arithmetic_allocator },
             .memory_store = MemoryArtifactStore.initWithLimits(
                 allocator,
                 options.response_cache_limits,
@@ -163,7 +170,7 @@ pub const CompilerSession = struct {
                 backing_store,
                 options.backend_cache_limits,
             ),
-            .frontend_state = FrontendRevisionState.init(allocator),
+            .frontend_state = FrontendRevisionState.initWithLimits(allocator, options.source_history_limits),
             .backing_store = backing_store,
         };
     }
@@ -252,11 +259,12 @@ pub const CompilerSession = struct {
             request,
         );
 
-        // Progress is always observable.
+        // Progress and native test artifact publication are always observable.
         // Solidity may consult a source loader for imports even when every
         // source entry has inline content. Other languages can observe it
         // through explicit source URLs.
         if (request.progress != null or
+            (request.native_test_selection != null and request.native_test_selection.?.artifact_sink != null) or
             (request.source_loader != null and requestMayObserveSourceLoader(
                 allocator,
                 request.input,
@@ -420,6 +428,7 @@ fn exactResponseReference(
     );
     key_builder.addInputBytes(request.solc_version.number());
     key_builder.addInputBytes(request.input);
+    if (request.native_test_selection) |selection| key_builder.addNativeTestSelection(selection);
     return .{
         .kind = .exact_response,
         .key = key_builder.finish(),
@@ -661,6 +670,81 @@ test "compiler session keeps source IDs stable across real Solidity revisions" {
     try std.testing.expect(session.frontend_state.isDirty(a));
     try std.testing.expect(session.frontend_state.isDirty(dep));
     try std.testing.expect(session.frontend_state.isDirty(z));
+}
+
+test "compiler session bounds source history before allocating dense syntax" {
+    const allocator = std.testing.allocator;
+    var session = CompilerSession.initWithOptions(allocator, .{
+        .source_history_limits = .{ .max_entries = 2 },
+    });
+    defer session.deinit();
+    var oracle: Libsolc.Dispatcher = .{};
+    const prefix =
+        \\{"language":"Solidity","sources":{"Base.sol":{"content":"contract Base {}"},"
+    ;
+    const suffix =
+        \\":{"content":"import \"Base.sol\"; contract Derived is Base {}"}},"settings":{"outputSelection":{"*":{"*":["abi"],"":["ast"]}}}}
+    ;
+    // The fourth revision retires three names. Revisiting a cached request
+    // must still advance the frontend and restore its original output IDs.
+    const files = [_][]const u8{ "A.sol", "B.sol", "C.sol", "D.sol", "A.sol" };
+    for (files, 0..) |file, index| {
+        const input = try std.mem.concat(allocator, u8, &.{ prefix, file, suffix });
+        defer allocator.free(input);
+        var expected = try oracle.compiler().compile(allocator, .{ .input = input });
+        defer expected.deinit();
+        var actual = try session.compile(allocator, .{ .input = input });
+        defer actual.deinit();
+        try common.standard_json.compareExact(expected.bytes, actual.bytes);
+        const stats = session.statistics().frontend;
+        try std.testing.expectEqual(index + 1, stats.revision);
+        try std.testing.expectEqual(2, stats.active_sources);
+        try std.testing.expectEqual(2 + index % 3, stats.known_sources);
+        try std.testing.expectEqual(stats.known_sources, session.frontend_state.syntax.?.sources.len);
+        try std.testing.expectEqual(index / 3, stats.source_id_epoch);
+        try std.testing.expectEqual(1, stats.graph_edges);
+        if (index == 3) {
+            try std.testing.expectEqual(0, stats.reused_syntax_sources);
+            try std.testing.expectEqual(0, stats.semantic_overlay_depth);
+            try std.testing.expect(session.frontend_state.sourceId("A.sol") == null);
+        }
+    }
+}
+
+test "source history byte limit preserves the last committed frontend on failure" {
+    const first =
+        \\{"language":"Solidity","sources":{"Original.sol":{"content":"contract Original {}"}},"settings":{"stopAfter":"parsing"}}
+    ;
+    const next =
+        \\{"language":"Solidity","sources":{"New.sol":{"content":"contract New {}"}},"settings":{"stopAfter":"parsing"}}
+    ;
+    const allocator = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var session = CompilerSession.initWithOptions(failing.allocator(), .{
+        .source_history_limits = .{ .max_bytes = 8 },
+    });
+    defer session.deinit();
+    var original = try session.compile(allocator, .{ .input = first });
+    defer original.deinit();
+    const before = session.statistics().frontend;
+    try std.testing.expectEqual("Original.sol".len, before.known_name_bytes);
+    const id = session.frontend_state.sourceId("Original.sol").?;
+    const syntax = session.frontend_state.syntax.?.get(id).?;
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, session.compile(allocator, .{ .input = next }));
+    try std.testing.expectEqualDeep(before, session.statistics().frontend);
+    try std.testing.expectEqual(id, session.frontend_state.sourceId("Original.sol").?);
+    try std.testing.expectEqual(syntax, session.frontend_state.syntax.?.get(id).?);
+    failing.fail_index = std.math.maxInt(usize);
+    var retry = try session.compile(allocator, .{ .input = next });
+    defer retry.deinit();
+    const after = session.statistics().frontend;
+    try std.testing.expectEqual(2, after.revision);
+    try std.testing.expectEqual(1, after.source_id_epoch);
+    try std.testing.expectEqual(1, after.known_sources);
+    try std.testing.expectEqual("New.sol".len, after.known_name_bytes);
+    try std.testing.expect(session.frontend_state.sourceId("Original.sol") == null);
 }
 
 test "compiler session dirties unchanged sources after frontend settings change" {
@@ -2161,6 +2245,7 @@ const ExactResponseRaceWorker = struct {
 };
 
 test "Solidity coherence is rechecked after a persistent response copy" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const first_input =
         \\{"language":"Solidity","sources":{"A.sol":{"content":"contract A {}"}},"settings":{"stopAfter":"parsing"}}
     ;
@@ -2209,13 +2294,14 @@ test "Solidity coherence is rechecked after a persistent response copy" {
         .failed = &failed,
     };
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = .limited(1),
+        .concurrent_limit = .limited(1),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var group: std.Io.Group = .init;
-    group.async(io, ExactResponseRaceWorker.run, .{&worker});
+    defer group.cancel(io);
     defer probe_store.release_get.store(true, .release);
+    try group.concurrent(io, ExactResponseRaceWorker.run, .{&worker});
 
     var wait_iterations: usize = 0;
     while (!probe_store.get_entered.load(.acquire) and
@@ -2224,13 +2310,7 @@ test "Solidity coherence is rechecked after a persistent response copy" {
     {
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
-    if (!probe_store.get_entered.load(.acquire)) {
-        probe_store.release_get.store(true, .release);
-        try group.await(io);
-        try std.testing.expect(!failed.load(.acquire));
-        try std.testing.expect(probe_store.get_entered.load(.acquire));
-        return;
-    }
+    try std.testing.expect(probe_store.get_entered.load(.acquire));
 
     // The presence preflight observed revision A. Commit B while the store is
     // copying A, then let the post-copy check reject and recompile A.
@@ -2412,6 +2492,7 @@ const CachedYulWorker = struct {
 };
 
 test "cached Yul responses do not wait for a Solidity frontend revision" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const yul_input =
         \\{"language":"Yul","sources":{"A.yul":{"content":"object \"A\" { code { stop() } }"}},"settings":{"outputSelection":{"*":{"*":["evm.bytecode.object"]}}}}
     ;
@@ -2424,7 +2505,6 @@ test "cached Yul responses do not wait for a Solidity frontend revision" {
     primed.deinit();
 
     var progress: BlockingSolidityProgress = .{};
-    defer progress.release.store(true, .release);
     var failed: std.atomic.Value(bool) = .init(false);
     var yul_completed: std.atomic.Value(bool) = .init(false);
     var solidity_worker: BlockingSolidityWorker = .{
@@ -2439,14 +2519,19 @@ test "cached Yul responses do not wait for a Solidity frontend revision" {
         .failed = &failed,
     };
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = .limited(2),
+        .concurrent_limit = .limited(2),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var group: std.Io.Group = .init;
-    group.async(io, BlockingSolidityWorker.run, .{&solidity_worker});
-    while (!progress.entered.load(.acquire)) std.atomic.spinLoopHint();
-    group.async(io, CachedYulWorker.run, .{&yul_worker});
+    defer group.cancel(io);
+    defer progress.release.store(true, .release);
+    try group.concurrent(io, BlockingSolidityWorker.run, .{&solidity_worker});
+    for (0..5_000) |_| {
+        if (progress.entered.load(.acquire)) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try group.concurrent(io, CachedYulWorker.run, .{&yul_worker});
 
     var wait_iterations: usize = 0;
     while (!yul_completed.load(.acquire) and wait_iterations < 2_000) : (wait_iterations += 1)
@@ -2484,6 +2569,7 @@ const ConcurrentSessionWorker = struct {
 };
 
 test "concurrent duplicate compilations share a real compiler session" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
     const input =
         \\{"language":"Yul","sources":{"A.yul":{"content":"object \"A\" { code { function f(a, b) -> r { r := add(mul(a, 7), b) } let x := f(calldataload(0), calldataload(32)) mstore(0, x) return(0, 32) } }"}},"settings":{"optimizer":{"enabled":true,"runs":500},"outputSelection":{"*":{"*":["evm.bytecode.object","evm.bytecode.opcodes"]}}}}
     ;
@@ -2511,11 +2597,14 @@ test "concurrent duplicate compilations share a real compiler session" {
     var failed: std.atomic.Value(bool) = .init(false);
     var workers: [worker_count]ConcurrentSessionWorker = undefined;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = .limited(worker_count),
+        .concurrent_limit = .limited(worker_count),
     });
     defer threaded.deinit();
     const io = threaded.io();
     var group: std.Io.Group = .init;
+    // Release workers even if a later submission fails.
+    defer group.cancel(io);
+    defer release.store(true, .release);
     for (&workers) |*worker| {
         worker.* = .{
             .session = &session,
@@ -2525,9 +2614,12 @@ test "concurrent duplicate compilations share a real compiler session" {
             .release = &release,
             .failed = &failed,
         };
-        group.async(io, ConcurrentSessionWorker.run, .{worker});
+        try group.concurrent(io, ConcurrentSessionWorker.run, .{worker});
     }
-    while (ready.load(.acquire) != worker_count) std.atomic.spinLoopHint();
+    for (0..5_000) |_| {
+        if (ready.load(.acquire) == worker_count) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
     release.store(true, .release);
     try group.await(io);
     try std.testing.expect(!failed.load(.acquire));

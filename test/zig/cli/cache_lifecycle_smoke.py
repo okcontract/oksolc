@@ -29,8 +29,6 @@ def run(binary):
         nested = project / 'src'
         nested.mkdir()
         config = parent / 'config' / 'oksolc'
-        config.mkdir(parents=True)
-        (config / 'config.toml').write_text('cache = true\n')
         env = dict(os.environ, XDG_CONFIG_HOME=str(config.parent),
                    XDG_CACHE_HOME=str(parent / 'cache'))
         env.pop('OKSOLC_CACHE_AUTH_KEY', None)
@@ -53,7 +51,7 @@ def run(binary):
 
         expected = compile(request(), '--no-cache')
         assert json.loads(expected)['contracts']['A.yul']['A']['evm']['bytecode']['object'] == '00'
-        assert not stats()['exists']
+        assert not stats()['exists'] and not config.exists()
         assert compile() == expected
         if os.name == 'posix':
             assert config.stat().st_mode & 0o777 == 0o700
@@ -61,6 +59,7 @@ def run(binary):
             assert key.stat().st_mode & 0o777 == 0o600
         summary = stats()
         assert summary['exists'] and summary['entries'] > 0, summary
+        assert summary['max_bytes'] == 2 * 1024 ** 3, summary
         database = Path(summary['path'])
         assert compile() == expected
         assert clean()['removed']
@@ -78,7 +77,23 @@ def run(binary):
         project_config.write_text('cache = false\n')
         assert compile() == expected
         assert not stats()['exists']
+        (config / 'config.toml').write_text('cache = false\n')
+        project_config.write_text('cache = true\n')
+        assert compile() == expected and not stats()['exists']
+        (config / 'config.toml').unlink()
         project_config.unlink()
+
+        # Missing, unusable and checkout-local stores fall back to memory.
+        unavailable = parent / 'unavailable'
+        unavailable.write_text('file, not a directory')
+        for variable in ('XDG_CACHE_HOME', 'XDG_CONFIG_HOME'):
+            for path in (unavailable, project / 'private'):
+                fallback = dict(env, **{variable: str(path)})
+                assert command('--standard-json', body=request(), environment=fallback) == expected
+                assert not stats()['exists'] and not (project / 'private').exists()
+        assert command('--standard-json', body=request(), environment={
+            k: v for k, v in env.items() if k not in ('HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME')
+        }) == expected
 
         assert compile() == expected
         command('cache', 'prune', '--max-entries', '0')
@@ -136,7 +151,7 @@ def run(binary):
         # Early configuration failures must not close stdin and hide their real
         # diagnostic behind a BrokenPipe error in the parent process.
         for configuration, extra_env, diagnostic in (
-            ('cache = true\njobs = 4\n', {}, b'JobsRequireParallel'),
+            ('jobs = 0\n', {}, b'InvalidJobCount'),
             ('cache = "invalid"\n', {}, b'InvalidProjectConfig'),
             ('cache = true\n', {'OKSOLC_CACHE_AUTH_KEY': 'invalid'}, b'InvalidCacheAuthenticationKey'),
         ):

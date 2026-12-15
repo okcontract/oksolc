@@ -1,0 +1,2 @@
+# A project cannot override this user opt-out.
+cache = false
