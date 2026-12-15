@@ -298,9 +298,12 @@ execution settings, including the fuzz seed, for all remaining tests.
 Run the full suite with `oksolc test` to replace the history after an
 intentional rename or removal.
 
-The runner reads the active Foundry profile and uses import remappings from
-both `remappings.txt` and `foundry.toml`. If both define the same context and
-prefix, `remappings.txt` takes precedence.
+The runner discovers installed Solidity packages in `lib` and `node_modules`
+by default. Set `libs = ["vendor"]` in the active Foundry profile to change
+the directories, or `auto_detect_remappings = false` to disable discovery.
+The runner searches within the project and configured include paths. It
+uses `remappings.txt` first, then `foundry.toml`, then discovered packages.
+Nested libraries can use their own installed version of a dependency.
 
 `gas_limit` sets the budget for each deployment and call and the initial
 value of `block.gaslimit`. The runner accepts integers and quoted decimal

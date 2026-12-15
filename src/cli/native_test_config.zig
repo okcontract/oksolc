@@ -13,11 +13,14 @@ pub const config_filename = "foundry.toml";
 const default_code_size_limit = std.math.maxInt(usize);
 
 pub const Settings = struct {
+    const default_libs: []const []const u8 = &.{ "lib", "node_modules" };
     pub const Endpoints = std.StringHashMapUnmanaged([]const u8);
     rpc_endpoints: Endpoints = .empty,
     test_dir: ?[]const u8 = null,
     skip: []const Skip.Pattern = &.{},
     remappings: []const []const u8 = &.{},
+    libs: []const []const u8 = default_libs,
+    auto_detect_remappings: bool = true,
     ignored_warnings_from: []const []const u8 = &.{},
     metadata_hash: ?MetadataHash = null,
     cbor_metadata: ?bool = null,
@@ -72,6 +75,8 @@ pub const Settings = struct {
             .test_dir = if (try entry.string("test")) |dir| try allocator.dupe(u8, dir) else null,
             .skip = try entry.skipPatterns(allocator),
             .remappings = try entry.remappings(allocator),
+            .libs = if (entry.get("libs") != null) try entry.paths(allocator, "libs", project_root) else default_libs,
+            .auto_detect_remappings = try entry.boolean("auto_detect_remappings") orelse true,
             .ignored_warnings_from = try entry.paths(allocator, "ignored_warnings_from", project_root),
             .metadata_hash = if (try entry.string("bytecode_hash")) |hash| try parseMetadataHash(hash) else null,
             .cbor_metadata = try entry.boolean("cbor_metadata"),
@@ -299,6 +304,9 @@ const Entries = struct {
         const paths_list = try arena.alloc([]const u8, value.array.items.len);
         for (value.array.items, paths_list) |item, *path| {
             if (item != .string) return error.InvalidFoundryTestConfig;
+            if (std.mem.eql(u8, name, "libs") and
+                (item.string.len == 0 or std.mem.findAny(u8, item.string, "\x00\r\n") != null))
+                return error.InvalidFoundryTestConfig;
             path.* = try std.Io.Dir.path.resolveAlloc(arena, &.{ root, item.string });
         }
         return paths_list;

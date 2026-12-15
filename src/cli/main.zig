@@ -801,7 +801,7 @@ fn nativeTestCommand(
     const metadata_hash = if (args.@"bytecode-hash") |hash| try test_config.parseMetadataHash(hash) else foundry.metadata_hash;
     const cbor_metadata = if (args.@"no-cbor-metadata" != 0) false else foundry.cbor_metadata;
     const input_settings: CompileInput.Options = .{
-        .remappings = try foundry.effectiveRemappings(scratch, remappings),
+        .remappings = try loader.testRemappings(scratch, project.project_root, foundry, remappings),
         .native_tests = true,
         .evm_version = runtime.codegen.name(),
         .optimizer_runs = args.@"optimizer-runs" orelse foundry.optimizer_runs orelse 200,
@@ -3121,6 +3121,37 @@ const FileSourceLoader = struct {
         return .{ .context = self, .read_fn = read, .read_with_root_fn = readWithRoot };
     }
 
+    fn testRemappings(
+        self: *FileSourceLoader,
+        arena: std.mem.Allocator,
+        project: []const u8,
+        settings: @import("native_test_config.zig").Settings,
+        file: ?[]const u8,
+    ) !?[]const u8 {
+        const explicit = try settings.effectiveRemappings(arena, file);
+        if (!settings.auto_detect_remappings) return explicit;
+        var discovery: @import("native_test_remappings.zig").Discovery = .{ .arena = arena, .io = self.io };
+        for (settings.libs) |lib| {
+            const absolute = try std.Io.Dir.path.resolveAlloc(arena, &.{ project, lib });
+            // Library discovery uses the same roots and no-follow policy as imports.
+            for (self.roots.items) |root| {
+                if (pathContainedBy(root.canonical_path, absolute)) break;
+            } else continue;
+            var directory = self.openCanonicalDirectory(absolute, true) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+                else => return err,
+            };
+            defer directory.close(self.io);
+            const path = if (pathContainedBy(project, absolute))
+                std.mem.trimStart(u8, absolute[project.len..], "/\\")
+            else
+                absolute;
+            std.mem.replaceScalar(u8, absolute, '\\', '/');
+            try discovery.scan(directory, path);
+        }
+        return discovery.merge(explicit);
+    }
+
     fn addRoot(self: *FileSourceLoader, path: []const u8, lookup: bool) !void {
         if (path.len == 0) return error.InvalidSourceRoot;
         const canonical = if (std.Io.Dir.path.isAbsolute(path))
@@ -4534,6 +4565,7 @@ test {
     _ = @import("install.zig");
     _ = @import("native_test_cache.zig");
     _ = @import("native_test_config.zig");
+    _ = @import("native_test_remappings.zig");
     _ = @import("native_test_json.zig");
     if (native_tests_enabled) _ = @import("native_test.zig");
     _ = ProjectSources;

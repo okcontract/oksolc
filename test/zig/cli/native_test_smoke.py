@@ -1293,6 +1293,61 @@ remappings = ["pkg/=vendor/second/"]
     expect_outcomes(run(compiler, project, ci), {'testValue()': 'passed'})
 
 
+def check_auto_remappings(compiler, project, env):
+    write_project(project, '''
+import {Number} from "sample/Number.sol";
+import {Nested} from "outer/Nested.sol";
+import {Version} from "release/Number.sol";
+import {Flat} from "flat/Number.sol";
+import {Token} from "@scope/token/contracts/Number.sol";
+contract Imports {
+    function testNumbers() public pure {
+        require(Number.get() == 1 && Nested.get() == 2 && Version.get() == 3);
+        require(Flat.get() == 4 && Token.get() == 5);
+    }
+}''')
+    def install(location, name, value):
+        directory = project / location
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'Number.sol').write_text(
+            f'library {name} {{ function get() internal pure returns (uint) {{ return {value}; }} }}')
+
+    install('lib/sample/src', 'Number', 1)
+    install('lib/outer/lib/sample/src', 'Number', 2)
+    install('lib/release/contracts', 'Version', 3)
+    install('lib/flat', 'Flat', 4)
+    install('node_modules/@scope/token/contracts', 'Token', 5)
+    install('vendor/sample/src', 'Number', 6)
+    install('lib/sample/test', 'Number', 7)
+    nested = project / 'lib/outer/src'
+    nested.mkdir()
+    (nested / 'Nested.sol').write_text('''
+import {Number} from "sample/Number.sol";
+library Nested { function get() internal pure returns (uint) { return Number.get(); } }
+''')
+    expect_outcomes(run(compiler, project, env, cwd=project / 'test'), {'testNumbers()': 'passed'})
+    config = project / 'foundry.toml'
+    config.write_text('''[profile.default]
+libs = ["vendor"]
+[profile.off]
+auto_detect_remappings = false
+[profile.empty]
+libs = []
+''')
+    (project / 'test/Case.t.sol').write_text('''
+import {Number} from "sample/Number.sol";
+contract Imports { function testCustom() public pure { require(Number.get() == 6); } }
+''')
+    expect_outcomes(run(compiler, project, env), {'testCustom()': 'passed'})
+    for profile in ('empty', 'off'):
+        missing = run(compiler, project, dict(env, FOUNDRY_PROFILE=profile))
+        assert missing.returncode == 1 and 'sample/Number.sol' in missing.stderr, missing
+    config.write_text('remappings = ["sample/=vendor/sample/src/"]\n')
+    expect_outcomes(run(compiler, project, env), {'testCustom()': 'passed'})
+    (project / 'remappings.txt').write_text('sample/=lib/sample/src/\n')
+    expect_outcomes(run(compiler, project, env), {'testCustom()': 'failed'})
+
+
 def check_inline_profile(compiler, project, env):
     write_project(project, INLINE_PROFILE)
     (project / 'foundry.toml').write_text('[profile.ci]\noptimizer_runs = 201\n')
@@ -1862,6 +1917,7 @@ def main():
         check_gas_limit(compiler, root / 'gas', env)
         check_skip(compiler, root / 'skip', env)
         check_remappings(compiler, root / 'remappings', env)
+        check_auto_remappings(compiler, root / 'automatic', env)
         check_inline_profile(compiler, root / 'profiles', env)
         check_optimizer_report(compiler, root / 'optimizer', env)
         check_reporting_and_overlap(compiler, root / 'reporting', env)
