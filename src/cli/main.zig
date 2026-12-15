@@ -836,13 +836,13 @@ fn nativeTestCommand(
         .solc_version = solc_version,
         .options = compile_options,
         .loader = &loader,
-        .read_paths = read_paths,
     };
     resources.options.test_progress = null;
     var services: TestServices.Services = .{
         .arena = .init(init.gpa),
         .io = init.io,
         .project_root = project.project_root,
+        .read_paths = read_paths,
         .context = &resources,
         .compile = NativeTestResources.compile,
         .read = NativeTestResources.read,
@@ -966,7 +966,6 @@ const NativeTestResources = struct {
     solc_version: SolcVersion,
     options: CompileOptions,
     loader: *FileSourceLoader,
-    read_paths: []const []const u8,
 
     fn compile(context: *anyopaque, allocator: std.mem.Allocator, query: TestServices.Query) ![]u8 {
         const self: *NativeTestResources = @ptrCast(@alignCast(context));
@@ -982,23 +981,15 @@ const NativeTestResources = struct {
         return allocator.dupe(u8, output.bytes);
     }
 
-    fn read(context: *anyopaque, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    fn read(context: *anyopaque, allocator: std.mem.Allocator, absolute: []const u8) ![]u8 {
         const self: *NativeTestResources = @ptrCast(@alignCast(context));
-        if (path.len == 0 or path.len > max_source_path_bytes or std.mem.findScalar(u8, path, 0) != null)
-            return error.InvalidTestFilePath;
-        const absolute = try std.Io.Dir.path.resolveAlloc(self.init.gpa, &.{ self.options.project_root, path });
-        defer self.init.gpa.free(absolute);
-        for (self.read_paths) |allowed| {
-            if (!pathContainedBy(allowed, absolute)) continue;
-            self.loader.reset();
-            return switch (try self.loader.readAuthorizedCandidateAlloc(allocator, absolute)) {
-                .contents => |data| data,
-                .not_found => error.TestFileNotFound,
-                .denied => error.TestFileReadDenied,
-                .too_large => error.TestFileTooLarge,
-            };
-        }
-        return error.TestFileReadDenied;
+        self.loader.reset();
+        return switch (try self.loader.readAuthorizedCandidateAlloc(allocator, absolute)) {
+            .contents => |data| data,
+            .not_found => error.TestFileNotFound,
+            .denied => error.TestFileReadDenied,
+            .too_large => error.TestFileTooLarge,
+        };
     }
 };
 

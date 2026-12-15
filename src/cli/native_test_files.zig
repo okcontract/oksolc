@@ -7,15 +7,32 @@ const codec = @import("native_test_codec.zig");
 const resources = @import("native_test_services.zig");
 const Services = resources.Services;
 const WorkerLease = resources.WorkerLease;
-const contained = @import("project_sources.zig").pathContainedBy;
 
 const File = union(enum) { contents: []const u8, directory, removed };
 const Entry = struct { path: []const u8, file: File };
 const Field = struct { group: []const u8, key: []const u8, json: []const u8 };
 
+// The command's immutable file cache and the append-only fixture overlay own
+// the bytes. Only the unread suffix belongs to the current invocation.
+const Reader = struct {
+    remaining: []const u8,
+
+    fn next(self: *Reader) ![]const u8 {
+        var line = self.remaining;
+        if (std.mem.findScalar(u8, line, '\n')) |end| {
+            self.remaining = line[end + 1 ..];
+            line = std.mem.cutSuffix(u8, line[0..end], "\r") orelse line[0..end];
+        } else self.remaining = "";
+        // Invalid text consumes just that line, leaving later lines readable.
+        if (!std.unicode.utf8ValidateSlice(line)) return error.InvalidTestTextFile;
+        return line;
+    }
+};
+
 pub const Files = struct {
     entries: std.ArrayList(Entry) = .empty,
     fields: std.ArrayList(Field) = .empty,
+    readers: std.StringHashMapUnmanaged(Reader) = .empty,
 
     pub const Checkpoint = struct { files: usize, fields: usize };
 
@@ -24,6 +41,7 @@ pub const Files = struct {
     }
 
     pub fn restore(self: *Files, allocator: std.mem.Allocator, mark: Checkpoint) void {
+        self.resetReaders(allocator);
         for (self.entries.items[mark.files..]) |entry| {
             allocator.free(entry.path);
             if (entry.file == .contents) allocator.free(entry.file.contents);
@@ -41,16 +59,57 @@ pub const Files = struct {
         self.restore(allocator, .{ .files = 0, .fields = 0 });
         self.entries.deinit(allocator);
         self.fields.deinit(allocator);
+        self.readers.deinit(allocator);
     }
 
     pub fn read(self: *const Files, allocator: std.mem.Allocator, services: *Services, path: []const u8, lease: ?*const WorkerLease) ![]const u8 {
-        const absolute = try absolutePath(allocator, services, path);
+        const absolute = try services.projectPath(allocator, path);
         defer allocator.free(absolute);
+        return self.readAt(services, absolute, lease);
+    }
+
+    fn readAt(self: *const Files, services: *Services, absolute: []const u8, lease: ?*const WorkerLease) ![]const u8 {
         if (self.lookup(absolute)) |file| return switch (file) {
             .contents => |contents| contents,
             .directory, .removed => error.TestFileNotFound,
         };
-        return services.file(path, lease);
+        return services.file(absolute, lease);
+    }
+
+    pub fn resetReaders(self: *Files, allocator: std.mem.Allocator) void {
+        if (self.readers.count() == 0) return;
+        var keys = self.readers.keyIterator();
+        while (keys.next()) |key| allocator.free(key.*);
+        self.readers.clearRetainingCapacity();
+    }
+
+    fn forgetReader(self: *Files, allocator: std.mem.Allocator, absolute: []const u8) void {
+        if (self.readers.fetchRemove(absolute)) |removed| allocator.free(removed.key);
+    }
+
+    pub fn closeFile(self: *Files, allocator: std.mem.Allocator, services: *Services, path: []const u8) !void {
+        const absolute = try services.projectPath(allocator, path);
+        defer allocator.free(absolute);
+        if (self.lookup(absolute) == null) try services.checkReadPath(absolute);
+        self.forgetReader(allocator, absolute);
+    }
+
+    fn reader(self: *Files, allocator: std.mem.Allocator, services: *Services, path: []const u8, lease: ?*const WorkerLease) !*Reader {
+        const absolute = try services.projectPath(allocator, path);
+        errdefer allocator.free(absolute);
+        if (self.readers.getPtr(absolute)) |open| {
+            allocator.free(absolute);
+            return open;
+        }
+        const contents = try self.readAt(services, absolute, lease);
+        const entry = try self.readers.getOrPut(allocator, absolute);
+        entry.value_ptr.* = .{ .remaining = contents };
+        return entry.value_ptr;
+    }
+
+    pub fn readLine(self: *Files, allocator: std.mem.Allocator, services: *Services, path: []const u8, lease: ?*const WorkerLease) ![]const u8 {
+        const open = try self.reader(allocator, services, path, lease);
+        return open.next();
     }
 
     fn lookup(self: *const Files, path: []const u8) ?File {
@@ -64,11 +123,12 @@ pub const Files = struct {
     }
 
     fn put(self: *Files, allocator: std.mem.Allocator, services: *Services, path: []const u8, file: File) !void {
-        const absolute = try absolutePath(allocator, services, path);
+        const absolute = try services.projectPath(allocator, path);
         errdefer allocator.free(absolute);
         const owned: File = if (file == .contents) .{ .contents = try allocator.dupe(u8, file.contents) } else file;
         errdefer if (owned == .contents) allocator.free(owned.contents);
         try self.entries.append(allocator, .{ .path = absolute, .file = owned });
+        if (file == .removed) self.forgetReader(allocator, absolute);
     }
 
     pub fn call(self: *Files, storage: std.mem.Allocator, services: *Services, selector: u32, args: codec.Arguments, allocator: std.mem.Allocator, output: *std.ArrayList(u8), lease: ?*const WorkerLease) !bool {
@@ -152,10 +212,32 @@ fn parse(allocator: std.mem.Allocator, data: []const u8) !std.json.Value {
     };
 }
 
-fn absolutePath(allocator: std.mem.Allocator, services: *Services, path: []const u8) ![]const u8 {
-    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.InvalidTestFilePath;
-    const absolute = try std.Io.Dir.path.resolveAlloc(allocator, &.{ services.project_root, path });
-    errdefer allocator.free(absolute);
-    if (!contained(services.project_root, absolute)) return error.TestFileReadDenied;
-    return absolute;
+test "line readers release paths and borrowed fixture data on every exit" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var services: Services = .{
+                .arena = .init(allocator),
+                .io = std.testing.io,
+                .project_root = "/project",
+                .read_paths = &.{},
+                .context = undefined,
+                .compile = undefined,
+                .read = undefined,
+            };
+            defer services.deinit();
+            var files: Files = .{};
+            defer files.deinit(allocator);
+            const mark = files.checkpoint();
+            try files.put(allocator, &services, "a", .{ .contents = "one\r\n\xff\ntwo" });
+            try std.testing.expectEqualStrings("one", try files.readLine(allocator, &services, "./a", null));
+            if (files.readLine(allocator, &services, "a", null)) |_| {
+                return error.TestExpectedError;
+            } else |err| if (err != error.InvalidTestTextFile) return err;
+            try std.testing.expectEqualStrings("two", try files.readLine(allocator, &services, "a", null));
+            try files.closeFile(allocator, &services, "./a");
+            try std.testing.expectEqualStrings("one", try files.readLine(allocator, &services, "a", null));
+            files.restore(allocator, mark);
+            try std.testing.expectEqual(0, files.readers.count());
+        }
+    }.run, .{});
 }

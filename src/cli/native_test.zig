@@ -504,6 +504,10 @@ fn writeOutcome(term: std.Io.Terminal, outcome: Outcome) !void {
             "vm.readFile: file read denied"
         else if (outcome.status == .unsupported and std.mem.eql(u8, detail.raw(), "TestFileReadDenied 0x16ed7bc4"))
             "vm.readFileBinary: file read denied"
+        else if (outcome.status == .unsupported and std.mem.eql(u8, detail.raw(), "TestFileReadDenied 0x70f55728"))
+            "vm.readLine: file read denied"
+        else if (outcome.status == .unsupported and std.mem.eql(u8, detail.raw(), "TestFileReadDenied 0x48c3241f"))
+            "vm.closeFile: file read denied"
         else
             detail.raw();
         try writer.writeAll("  ·  ");
@@ -1863,6 +1867,7 @@ test "an early suite finishes while later codegen is held and a resource waiter 
             .arena = .init(allocator),
             .io = io,
             .project_root = root,
+            .read_paths = &.{root},
             .context = &fixture,
             .read = Fixture.read,
             .compile = Fixture.compile,

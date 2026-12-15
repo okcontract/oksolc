@@ -6,6 +6,7 @@ const std = @import("std");
 const artifacts = @import("native_test_artifacts.zig");
 const custom_errors = @import("native_test_errors.zig");
 const Progress = @import("native_test_progress.zig").Progress;
+const contained = @import("project_sources.zig").pathContainedBy;
 
 pub const Query = union(enum) {
     catalog,
@@ -58,6 +59,7 @@ pub const Services = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     project_root: []const u8,
+    read_paths: []const []const u8,
     context: *anyopaque,
     compile: *const fn (*anyopaque, std.mem.Allocator, Query) anyerror![]u8,
     read: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]u8,
@@ -73,14 +75,31 @@ pub const Services = struct {
         self.arena.deinit();
     }
 
-    pub fn file(self: *Services, path: []const u8, lease: ?*const WorkerLease) ![]const u8 {
+    pub fn projectPath(self: *const Services, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+        if (path.len == 0 or path.len > 16 * 1024 or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidTestFilePath;
+        const absolute = try std.Io.Dir.path.resolveAlloc(allocator, &.{ self.project_root, path });
+        errdefer allocator.free(absolute);
+        if (!contained(self.project_root, absolute)) return error.TestFileReadDenied;
+        return absolute;
+    }
+
+    pub fn checkReadPath(self: *const Services, absolute: []const u8) !void {
+        for (self.read_paths) |allowed| {
+            if (contained(allowed, absolute)) return;
+        }
+        return error.TestFileReadDenied;
+    }
+
+    pub fn file(self: *Services, absolute: []const u8, lease: ?*const WorkerLease) ![]const u8 {
+        try self.checkReadPath(absolute);
         if (lease) |worker| try worker.waitForResources();
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.files.get(path)) |contents| return contents;
+        if (self.files.get(absolute)) |contents| return contents;
         const allocator = self.arena.allocator();
-        const contents = try self.read(self.context, allocator, path);
-        try self.files.put(allocator, try allocator.dupe(u8, path), contents);
+        const contents = try self.read(self.context, allocator, absolute);
+        try self.files.put(allocator, try allocator.dupe(u8, absolute), contents);
         return contents;
     }
 
@@ -110,7 +129,9 @@ pub const Services = struct {
                 bytecode: artifacts.Bytecode = .{},
                 deployedBytecode: artifacts.Bytecode = .{},
             };
-            var parsed = std.json.parseFromSlice(JsonArtifact, allocator, try self.file(reference, lease), .{ .ignore_unknown_fields = true }) catch |err| {
+            const absolute = try self.projectPath(allocator, reference);
+            defer allocator.free(absolute);
+            var parsed = std.json.parseFromSlice(JsonArtifact, allocator, try self.file(absolute, lease), .{ .ignore_unknown_fields = true }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 return error.InvalidTestArtifact;
             };

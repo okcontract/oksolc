@@ -176,6 +176,7 @@ pub const Host = struct {
 
     pub fn reset(self: *Host) void {
         self.last_selector = null;
+        self.files.resetReaders(self.allocator);
         if (self.assertion_failure) |failure| {
             if (failure == .revert_expectation) self.allocator.free(failure.revert_expectation);
         }
@@ -498,6 +499,23 @@ pub const Host = struct {
                 const bytes = try self.files.read(self.allocator, resources, try args.dynamic(0), self.resource_lease);
                 if (selector == 0x60f9bb11 and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidTestTextFile;
                 return writeDynamic(allocator, output, bytes);
+            },
+            0x70f55728 => { // readLine(string)
+                const resources = self.services orelse return error.TestFileReadDenied;
+                const line = self.files.readLine(self.allocator, resources, try args.dynamic(0), self.resource_lease) catch |err| {
+                    const message = switch (err) {
+                        error.TestFileNotFound => "vm.readLine: file not found",
+                        error.InvalidTestTextFile => "vm.readLine: invalid UTF-8",
+                        else => return err,
+                    };
+                    try writeCheatcodeError(allocator, output, message);
+                    return error.TestHostReverted;
+                };
+                return writeDynamic(allocator, output, line);
+            },
+            0x48c3241f => { // closeFile(string)
+                const resources = self.services orelse return error.TestFileReadDenied;
+                return self.files.closeFile(self.allocator, resources, try args.dynamic(0));
             },
             0x2b589b28, 0x995d5b03 => { // lastCallGas and lastFrameGas
                 const gas = (if (selector == 0x2b589b28) self.last_call_gas else self.last_frame_gas) orelse return error.NoGasObservation;

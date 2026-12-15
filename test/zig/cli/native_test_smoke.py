@@ -1916,11 +1916,101 @@ contract IndependentTest {
     assert permitted.returncode == 0 and '2 passed' in permitted.stdout, permitted
 
 
+def check_file_lines(compiler, project, env):
+    write_project(project, r'''
+interface Vm {
+    function readLine(string calldata) external view returns (string memory);
+    function closeFile(string calldata) external;
+    function readFile(string calldata) external view returns (string memory);
+    function writeFile(string calldata, string calldata) external;
+    function removeFile(string calldata) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256) external returns (bool);
+}
+contract Lines {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    function line(string memory path, string memory value) internal view {
+        require(keccak256(bytes(vm.readLine(path))) == keccak256(bytes(value)), value);
+    }
+    function setUp() external {
+        line("lines", "first");
+        vm.writeFile("virtual", "a\nb\n");
+        line("virtual", "a");
+    }
+    function testLines() external {
+        vm.closeFile("missing");
+        line("lines", "first");
+        line("virtual", "a");
+        line("./lines", unicode"café");
+        require(bytes(vm.readFile("lines")).length > 0);
+        line("lines", "");
+        line("lines", "end\r");
+        line("lines", "");
+        line("lines", "");
+        vm.closeFile("./lines");
+        vm.closeFile("lines");
+        line("lines", "first");
+        line("virtual", "b");
+        line("virtual", "");
+    }
+    function checkError(string memory path) internal view {
+        try vm.readLine(path) returns (string memory) { revert("read should fail"); }
+        catch (bytes memory data) { require(bytes4(data) == bytes4(keccak256("CheatcodeError(string)"))); }
+    }
+    function testErrors() external view {
+        checkError("missing");
+        line("invalid", "valid");
+        checkError("invalid");
+        line("invalid", "next");
+    }
+    function testVirtual() external {
+        line("virtual", "a");
+        vm.removeFile("./virtual");
+        checkError("virtual");
+        vm.writeFile("virtual", "new\ncontents");
+        line("virtual", "new");
+        vm.closeFile("virtual");
+        line("./virtual", "new");
+    }
+    function readThenRevert() external view { vm.readLine("lines"); revert(); }
+    function testRevert() external {
+        try this.readThenRevert() {} catch {}
+        uint256 id = vm.snapshotState();
+        line("lines", unicode"café");
+        require(vm.revertToState(id));
+        line("lines", "");
+        line("lines", "end\r");
+    }
+    function testFuzz(uint256) external view {
+        line("lines", "first");
+        line("virtual", "a");
+    }
+}
+contract Peer {
+    function testPeer() external view {
+        Vm vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+        require(keccak256(bytes(vm.readLine("lines"))) == keccak256("first"));
+    }
+}
+''')
+    (project / 'lines').write_bytes('first\r\ncafé\n\nend\r'.encode())
+    (project / 'invalid').write_bytes(b'valid\n\xff\nnext\n')
+    for options in (('--isolate', '--test-jobs', '1'), ('--no-isolate', '--test-jobs', '2', '--overlap')):
+        rows = expect_outcomes(run(compiler, project, env, *options, '--fuzz-runs', '4'), {
+            'testLines()': 'passed', 'testErrors()': 'passed', 'testVirtual()': 'passed',
+            'testRevert()': 'passed', 'testFuzz(uint256)': 'passed', 'testPeer()': 'passed',
+        })
+        assert rows['testFuzz(uint256)']['fuzz']['runs'] == 4, rows
+    assert not (project / 'virtual').exists()
+
+
 def check_file_read_defaults(compiler, project, env):
     write_project(project, '''
 interface Vm {
     function readFile(string calldata) external view returns (string memory);
     function readFileBinary(string calldata) external view returns (bytes memory);
+    function readLine(string calldata) external view returns (string memory);
+    function closeFile(string calldata) external;
     function getCode(string calldata) external returns (bytes memory);
 }
 contract FileTest {
@@ -1928,6 +2018,10 @@ contract FileTest {
     function testText() external view {
         require(keccak256(bytes(vm.readFile("root.txt"))) == keccak256("ready"));
     }
+    function testLine() external view {
+        require(keccak256(bytes(vm.readLine("root.txt"))) == keccak256("ready"));
+    }
+    function testClose() external { vm.closeFile("./root.txt"); }
     function testBinary() external view {
         require(keccak256(vm.readFileBinary("fixtures/nested/input.bin")) == keccak256(hex"ff00"));
     }
@@ -1944,7 +2038,10 @@ contract FileTest {
 
     def check(cwd, text, binary, *options):
         result = run(compiler, project, env, '--include-path', str(project.parent), *options, cwd=cwd)
-        rows = expect_outcomes(result, {'testText()': text, 'testBinary()': binary, 'testOutsideArtifact()': 'unsupported'})
+        rows = expect_outcomes(result, {
+            'testText()': text, 'testLine()': text, 'testClose()': text,
+            'testBinary()': binary, 'testOutsideArtifact()': 'unsupported',
+        })
         for outcome in rows.values():
             if outcome['status'] == 'unsupported':
                 assert outcome['detail'].startswith('TestFileReadDenied'), outcome
@@ -2004,6 +2101,7 @@ def main():
         check_reporting_and_overlap(compiler, root / 'reporting', env)
         check_terminal_progress(compiler, root / 'terminal', env)
         check_shared_failures(compiler, root / 'shared', env)
+        check_file_lines(compiler, root / 'lines', env)
         check_file_read_defaults(compiler, root / 'reads', env)
         check_halmos_discovery(compiler, root / 'halmos', env)
         check_rerun_failed(compiler, root / 'retry', env)

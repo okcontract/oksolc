@@ -330,6 +330,14 @@ caught call revert. So do transfers, storage writes, and deployments from
 successful `vm.executeTransaction` calls. The enclosing call's own changes
 roll back, and each test and fuzz trial starts from its prepared fixture.
 
+`vm.readLine(path)` reads one UTF-8 line at a time from a project file or
+an in-memory fixture. It strips LF or CRLF and returns an empty string at
+end of file. Equivalent paths share a cursor until `vm.closeFile(path)`
+resets it. Cursors survive caught reverts and snapshot restores within a
+call. Each test and fuzz trial starts at the beginning. Disk reads default
+to project files under the working directory. Use `--allow-read PATH` to
+select readable project files or directories.
+
 `vm.executeTransaction` checks the signed nonce and gas limits, but charges
 no gas fees. The sender only needs to cover the transferred value. A rejected
 transaction leaves the nonce unchanged. If execution reverts or halts,
