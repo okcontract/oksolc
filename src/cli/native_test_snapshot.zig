@@ -175,12 +175,32 @@ const Patch = struct {
     }
 };
 
+/// A snapshot taken midway through an invocation owns a separate world.
+/// Commit its pending account changes exactly once, using the engine's
+/// SELFDESTRUCT and empty-account rules. Warm accesses survive the boundary.
+pub fn finish(saved: *State, rules: evm.profile.Rules) !void {
+    const active = if (saved.active) |*value| value else return;
+    var pending = try evm.Transaction.init(&saved.world, .{
+        .sender = 0,
+        .recipient = null,
+        .fork = rules.fork,
+        .profile = rules.profile,
+    });
+    defer pending.deinit();
+    inline for (.{ "originals", "transient", "test_loaded_addresses", "touched", "created", "selfdestructed" }) |name| {
+        std.mem.swap(@TypeOf(@field(pending, name)), &@field(pending, name), &@field(active, name));
+    }
+    try pending.commit();
+    active.refund = 0;
+}
+
 /// Keep only changed accounts, fields and slots in the enclosing EVM journal.
 /// The saved snapshot remains reusable and owns its original state.
 pub fn restore(tx: *evm.Transaction, saved: *const State) !void {
     const a = tx.allocator;
     var metadata = saved.*;
     metadata.world.accounts = Accounts.init(a);
+    if (metadata.active) |*active| active.scope = tx.test_scope;
     var replacement = try metadata.clone(a);
     defer replacement.deinit();
 
@@ -209,6 +229,41 @@ pub fn restore(tx: *evm.Transaction, saved: *const State) !void {
     patch.installed = true;
     // The two preceding journal entries leave one reserved slot in this active transaction.
     tx.undo.appendAssumeCapacity(.{ .test_host = .{ .context = patch, .finish = Patch.afterMetadata } });
+}
+
+test "inheriting a snapshot finalizes its own accounts under the captured fork rules" {
+    const a = std.testing.allocator;
+    for ([_]evm.Spec{ .shanghai, .cancun }) |fork| {
+        var saved: State = .{ .world = .init(a), .active = .init(a) };
+        defer saved.deinit();
+        const active = &saved.active.?;
+        const created = 0x100;
+        const existing = 0x101;
+        const empty = 0x102;
+        for ([_]u160{ created, existing }) |address| {
+            try saved.world.setCode(address, "code");
+            try saved.world.setStorage(address, 1, 42);
+            try saved.world.complete_storage.put(address, {});
+            try active.selfdestructed.put(address, {});
+        }
+        try active.created.put(created, {});
+        try saved.world.setStorage(empty, 1, 42);
+        try active.touched.put(empty, {});
+        try active.warm_addresses.put(existing, {});
+        try active.transient.put(.{ .address = existing, .slot = 1 }, 42);
+
+        try finish(&saved, .{ .fork = fork });
+        try std.testing.expect(!saved.world.accounts.contains(created));
+        try std.testing.expect(!saved.world.complete_storage.contains(created));
+        try std.testing.expect(!saved.world.accounts.contains(empty));
+        try std.testing.expectEqual(fork == .cancun, saved.world.accounts.contains(existing));
+        try std.testing.expectEqual(fork == .cancun, saved.world.complete_storage.contains(existing));
+        try std.testing.expect(active.warm_addresses.contains(existing));
+        try std.testing.expectEqual(0, active.transient.count());
+        try std.testing.expectEqual(0, active.selfdestructed.count());
+        try std.testing.expectEqual(0, active.created.count());
+        try std.testing.expectEqual(0, active.touched.count());
+    }
 }
 
 test "unwinding a fork snapshot discards reads hydrated on that fork" {

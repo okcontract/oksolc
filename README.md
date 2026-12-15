@@ -323,6 +323,16 @@ transaction leaves the nonce unchanged. If execution reverts or halts,
 the caller can catch `CheatcodeError(string)`. The sender's nonce increment
 and accepted EIP-7702 authorizations survive the revert.
 
+The runner finalizes a signed transaction before `vm.executeTransaction`
+returns. Under Shanghai, a successful `SELFDESTRUCT` therefore removes code
+and storage immediately. From Cancun onward, deletion requires creation
+in that same signed transaction.
+
+A snapshot restored during its original invocation includes pending account
+changes. When a later test restores a `setUp()` snapshot, the runner has
+already applied the snapshot's account deletions and cleared its transient
+storage. The snapshot retains its warm account and storage accesses.
+
 After a caught revert the runner reapplies signed balance changes to the
 caller's restored balances. If a debit would overdraw an account or a credit
 would overflow its balance, the test fails before any changes are replayed.

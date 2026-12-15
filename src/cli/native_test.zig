@@ -1417,7 +1417,7 @@ fn deploy(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     if (result.execution.status == .success) host.captureFailure(tx.world);
     if (result.execution.status == .success and host.expected_revert == null)
         try host.expected_events.completeRoot(host.allocator);
-    if (result.execution.status == .success) try commitTestWorld(host, tx) else try tx.commit();
+    if (result.execution.status == .success) try commitTestWorld(host, tx, mark) else try tx.commit();
     keep_context = result.execution.status == .success;
     return result;
 }
@@ -1458,7 +1458,7 @@ fn invoke(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     // A discarded transaction rolls back through the journal. This preserves
     // the prepared world and its already analyzed code between test trials.
     if (persistence == .save) {
-        if (result.status == .success) try commitTestWorld(host, tx) else try tx.commit();
+        if (result.status == .success) try commitTestWorld(host, tx, mark) else try tx.commit();
         keep_context = result.status == .success;
     }
     // The EVM counter excludes the transaction stipend. Settle the whole
@@ -1471,8 +1471,9 @@ fn invoke(executor: *evm.Executor, host: *Host, world: *TestWorld, runtime: Runt
     return result;
 }
 
-fn commitTestWorld(host: *Host, tx: *evm.Transaction) !void {
+fn commitTestWorld(host: *Host, tx: *evm.Transaction, mark: Host.FixtureCheckpoint) !void {
     const head = try host.forks.capture(host.allocator, tx.world);
+    try host.finishSnapshots(mark, .{ .fork = tx.fork, .profile = tx.profile });
     try tx.commit();
     if (tx.world.remote) |*remote| remote.test_revision = head;
 }

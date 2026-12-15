@@ -6,6 +6,7 @@ const terminal = @import("terminal.zig");
 const evm = @import("okevm");
 const abi = @import("native_test_abi.zig");
 const fixture = @import("native_test_context.zig");
+const snapshot_state = @import("native_test_snapshot.zig");
 const events = @import("native_test_events.zig");
 const console_calls = @import("native_test_console.zig");
 const codec = @import("native_test_codec.zig");
@@ -197,6 +198,18 @@ pub const Host = struct {
         }
     }
 
+    // Only a successful saved invocation can pass snapshots to another one.
+    // Include inactive forks captured alongside the active world.
+    pub fn finishSnapshots(self: *Host, mark: FixtureCheckpoint, rules: evm.profile.Rules) !void {
+        for (self.snapshots.items[mark.snapshots..]) |slot| {
+            const snapshot = slot orelse continue;
+            try snapshot_state.finish(&snapshot.state, snapshot.environment.rules orelse rules);
+        }
+        for (self.forks.revisions.items[mark.forks.revisions..]) |*revision| {
+            try snapshot_state.finish(&revision.state, revision.block.env.rules orelse rules);
+        }
+    }
+
     fn dropSnapshots(self: *Host, from: usize) void {
         for (self.snapshots.items[from..]) |slot| if (slot) |snapshot| self.destroySnapshot(snapshot);
         self.snapshots.items.len = from;
@@ -326,6 +339,8 @@ pub const Host = struct {
                 errdefer self.allocator.destroy(snapshot);
                 var state = try tx.snapshotTestState();
                 errdefer state.deinit();
+                // The EIP-161 touch of address 3 lives outside the undo journal.
+                if (tx.ripemd_touched) try state.active.?.touched.put(3, {});
                 if (state.world.remote) |*remote| remote.test_revision = try self.forks.capture(self.allocator, tx.world);
                 snapshot.* = .{
                     .state = state,
@@ -351,7 +366,7 @@ pub const Host = struct {
                 self.captureFailure(tx.world);
                 try self.fixture.journalSnapshotBlock(tx, changes_fork, snapshot.block_hash_head);
                 try self.forks.restoreSnapshot(tx);
-                try @import("native_test_snapshot.zig").restore(tx, &snapshot.state);
+                try snapshot_state.restore(tx, &snapshot.state);
                 try self.writes.noteRestore(tx, request.depth);
                 env.* = snapshot.environment;
                 self.fixture.block_hash_head = snapshot.block_hash_head;

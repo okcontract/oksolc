@@ -508,6 +508,58 @@ contract PersistenceTest {
         assert rows['testNested(bool)']['fuzz']['runs'] == 8, rows
 
 
+def check_snapshot_lifecycle(compiler, project, env):
+    write_project(project, '''
+interface Vm {
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256) external returns (bool);
+    function getNonce(address) external view returns (uint64);
+    function load(address, bytes32) external view returns (bytes32);
+    function etch(address, bytes calldata) external;
+}
+contract Temporary {
+    uint256 public value = 42;
+    function destroy() external { selfdestruct(payable(msg.sender)); }
+}
+contract SnapshotLifecycleTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    address victim;
+    uint256 beforeDestruction;
+    uint256 point;
+    // Keep creation and destruction in the same transaction even under --isolate.
+    function setUp() external { this.prepare(); }
+    function prepare() external {
+        Temporary target = new Temporary();
+        victim = address(target);
+        beforeDestruction = vm.snapshotState();
+        target.destroy();
+        uint256 id = vm.snapshotState();
+        require(vm.revertToState(id));
+        require(victim.code.length != 0 && target.value() == 42, "premature deletion");
+        point = id;
+    }
+    function testInheritedDeletion() external {
+        address target = victim;
+        uint256 original = beforeDestruction;
+        uint256 id = point;
+        require(target.code.length == 0, "setup deletion");
+        for (uint256 i; i < 2; ++i) {
+            vm.etch(target, hex"fe");
+            require(vm.revertToState(id));
+            require(target.code.length == 0 && vm.getNonce(target) == 0, "account restored");
+            require(vm.load(target, 0) == 0, "storage restored");
+        }
+        require(vm.revertToState(original));
+        require(Temporary(target).value() == 42, "earlier snapshot lost its contract");
+    }
+}
+''')
+    for mode in ('--isolate', '--no-isolate'):
+        for fork in ('Shanghai', 'Cancun'):
+            expect_outcomes(run(compiler, project, env, mode, '--fork', fork, '--evm-version', 'shanghai'),
+                            {'testInheritedDeletion()': 'passed'})
+
+
 def check_signed_transactions(compiler, project, env):
     write_project(project, '''
 interface Vm {
@@ -1585,6 +1637,7 @@ def main():
         check_assertion_flags(compiler, root / 'assertions', env)
         check_revert_expectations(compiler, root / 'revert-expectations', env)
         check_persistent_writes(compiler, root / 'writes', env)
+        check_snapshot_lifecycle(compiler, root / 'snapshot-lifecycle', env)
         check_signed_transactions(compiler, root / 'transactions', env)
         check_events(compiler, root / 'events', env)
         check_deployment_limit(compiler, root / 'deployment', env)

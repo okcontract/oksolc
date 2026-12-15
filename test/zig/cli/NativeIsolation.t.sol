@@ -100,12 +100,33 @@ contract NativeSnapshotTest {
     address constant account = address(12345);
     address constant later = address(45678);
     uint256 baseline;
+    uint256 transient scratch;
 
     function setUp() public {
         vm.deal(account, 10);
         vm.etch(account, hex"600100");
         vm.store(account, bytes32(0), bytes32(uint256(1)));
+        scratch = 11;
+        require(account.balance == 10 && baseline == 0);
         baseline = vm.snapshotState();
+    }
+
+    function checkSnapshotAccesses(uint256 id, uint256 expectedScratch) external {
+        require(vm.revertToState(id));
+        require(scratch == expectedScratch, "wrong transient value");
+        uint256 start = gasleft();
+        require(account.balance == 10 && baseline == 0);
+        // Both reads were warm at the snapshot. Either cold read costs over 2,000 gas.
+        require(start - gasleft() < 1000, "lost snapshot warmth");
+    }
+
+    function testSnapshotAccesses() public {
+        uint256 setupId = baseline;
+        require(account.balance == 10);
+        scratch = 22;
+        uint256 current = vm.snapshotState();
+        this.checkSnapshotAccesses(current, 22);
+        this.checkSnapshotAccesses(setupId, 0);
     }
 
     function checkBaseline() internal view {
