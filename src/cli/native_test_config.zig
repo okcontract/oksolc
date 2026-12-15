@@ -22,6 +22,7 @@ pub const Settings = struct {
     evm_version: ?[]const u8 = null,
     solc_version: ?SolcVersion = null,
     optimizer_runs: ?u32 = null,
+    gas_limit: ?u64 = null,
     code_size_limit: usize = default_code_size_limit,
     allow_internal_expect_revert: ?bool = null,
     legacy_assertions: bool = false,
@@ -79,6 +80,7 @@ pub const Settings = struct {
             else
                 null,
             .optimizer_runs = try entry.unsigned(u32, "optimizer_runs"),
+            .gas_limit = try entry.gasLimit(),
             .code_size_limit = try entry.unsigned(usize, "code_size_limit") orelse default_code_size_limit,
             .fuzz_runs = try fuzz.unsigned(u32, "runs"),
             .invariant_runs = try invariant.unsigned(u32, "runs"),
@@ -242,6 +244,16 @@ const Entries = struct {
         return std.math.cast(T, value.integer) orelse error.InvalidFoundryTestConfig;
     }
 
+    fn gasLimit(self: Entries) !?u64 {
+        const limit = self.get("gas_limit") orelse return null;
+        if (limit != .string) return self.unsigned(u64, "gas_limit");
+        // Foundry also accepts quoted decimal limits. The engine's block
+        // environment and --gas-limit both cap the budget at 2^63 - 1.
+        if (std.ascii.eqlIgnoreCase(limit.string, "max")) return std.math.maxInt(i64);
+        if (std.mem.findScalar(u8, limit.string, '_') != null) return error.InvalidFoundryTestConfig;
+        return std.fmt.parseInt(u64, limit.string, 10) catch return error.InvalidFoundryTestConfig;
+    }
+
     fn string(self: Entries, name: []const u8) !?[]const u8 {
         const value = self.get(name) orelse return null;
         return if (value == .string) value.string else error.InvalidFoundryTestConfig;
@@ -305,6 +317,28 @@ test "native tests use compiler settings and discovery path from the default Fou
     try std.testing.expectEqualStrings("cancun", settings.evm_version.?);
     try std.testing.expectEqual(@as(u32, 254), settings.optimizer_runs.?);
     try std.testing.expectEqual(SolcVersion.parse("0.8.36").?, settings.solc_version.?);
+}
+
+test "Foundry gas limits accept integers and quoted decimal budgets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config =
+        \\gas_limit = 1
+        \\[profile.default]
+        \\gas_limit = 30_000_000
+        \\[profile.ci]
+        \\gas_limit = "40000000"
+        \\[profile.large]
+        \\gas_limit = "max"
+    ;
+    try std.testing.expectEqual(30_000_000, (try Settings.parse(a, config, "other", ".")).gas_limit.?);
+    try std.testing.expectEqual(40_000_000, (try Settings.parse(a, config, "ci", ".")).gas_limit.?);
+    try std.testing.expectEqual(std.math.maxInt(i64), (try Settings.parse(a, config, "large", ".")).gas_limit.?);
+    for ([_][]const u8{ "-1", "false", "1.5", "'-2'", "'30_000'", "'18446744073709551616'" }) |invalid| {
+        const contents = try a.print("gas_limit = {s}", .{invalid});
+        try std.testing.expectError(error.InvalidFoundryTestConfig, Settings.parse(a, contents, "default", "."));
+    }
 }
 
 test "Foundry remappings preserve contexts and give remappings.txt priority" {

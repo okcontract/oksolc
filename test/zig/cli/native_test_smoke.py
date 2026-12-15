@@ -1205,6 +1205,25 @@ contract GasTest {
     expect_outcomes(run(compiler, project, env), {'testGasBudget()': 'passed'})
     rows = expect_outcomes(run(compiler, project, env, '--gas-limit', '30000000'), {'testGasBudget()': 'failed'})
     assert rows['testGasBudget()']['phase'] == 'deploy', rows
+    config = project / 'foundry.toml'
+    config.write_text('[profile.default]\ngas_limit = 30_000_000\n[profile.ci]\ngas_limit = "1073741824"\n')
+    rows = expect_outcomes(run(compiler, project, env), {'testGasBudget()': 'failed'})
+    assert rows['testGasBudget()']['phase'] == 'deploy', rows
+    expect_outcomes(run(compiler, project, dict(env, FOUNDRY_PROFILE='ci')), {'testGasBudget()': 'passed'})
+    expect_outcomes(run(compiler, project, env, '--gas-limit', '1073741824'), {'testGasBudget()': 'passed'})
+    (project / 'test' / 'Case.t.sol').write_text('''
+contract GasTest {
+    function setUp() external view { require(block.gaslimit == 30_000_000); }
+    function testGasBudget() external view {
+        require(gasleft() <= 30_000_000 && gasleft() > 29_000_000);
+        require(block.gaslimit == 30_000_000);
+    }
+}''')
+    expect_outcomes(run(compiler, project, env, cwd=project / 'test'), {'testGasBudget()': 'passed'})
+    for invalid in ('0', '"9223372036854775808"'):
+        config.write_text(f'gas_limit = {invalid}\n')
+        result = run(compiler, project, env)
+        assert result.returncode == 1 and 'InvalidGasLimit' in result.stderr, result
 
 
 def check_remappings(compiler, project, env):

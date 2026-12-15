@@ -118,7 +118,7 @@ const test_params = clap.parseParamsComptime(
     \\--optimizer-runs <COUNT>        Optimizer runs (default: 200).
     \\--bytecode-hash <HASH>           Bytecode metadata hash (ipfs, bzzr1, or none).
     \\--no-cbor-metadata               Omit the bytecode metadata trailer.
-    \\--gas-limit <GAS>               Gas budget per deployment or call (Foundry default: 1073741824).
+    \\--gas-limit <GAS>               Gas budget per deployment or call (default: foundry.toml gas_limit or 1073741824).
     \\--code-size-limit <COUNT>        Runtime byte limit for test deployments (initcode limit is twice this).
     \\--fuzz-runs <COUNT>              Accepted trials per parameterized test (default: 256). Zero marks selected fuzz tests unsupported (exit 1).
     \\--fuzz-max-rejects <COUNT>       Maximum rejected assumptions per test (default: 4096).
@@ -581,7 +581,7 @@ fn reportTestError(io: std.Io, err: anyerror) !void {
         error.UnknownRuntimeFork => "Choose a supported Ethereum fork with --fork.",
         error.IncompatibleEvmVersion => "Choose an --evm-version supported by the runtime fork.",
         error.UnknownEvmVersion => "Choose a supported Solidity --evm-version.",
-        error.InvalidGasLimit => "Choose a --gas-limit between 1 and 9223372036854775807.",
+        error.InvalidGasLimit => "Set gas_limit or --gas-limit to a value between 1 and 9223372036854775807.",
         else => null,
     };
     if (reason) |description| {
@@ -709,7 +709,7 @@ fn nativeTestCommand(
         record.isolate orelse foundry.isolate,
     );
     record.isolate = isolate;
-    const runtime = try runner.Runtime.parse(args.fork orelse "BPO2", args.@"evm-version" orelse foundry.evm_version, args.@"gas-limit");
+    const runtime = try runner.Runtime.parse(args.fork orelse "BPO2", args.@"evm-version" orelse foundry.evm_version, args.@"gas-limit" orelse foundry.gas_limit);
     const solc_version = try selectSolcVersion(init.io, args.@"solc-version", global_solc_version orelse foundry.solc_version orelse SolcVersion.default);
     for (args.@"test-env") |assignment| {
         const separator = std.mem.findScalar(u8, assignment, '=') orelse return error.InvalidTestEnvironmentAssignment;
