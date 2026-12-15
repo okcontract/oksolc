@@ -260,6 +260,8 @@ pub fn build(b: *std.Build) !void {
         },
     });
     cli_module.addOptions("cli_options", cli_options);
+    if (target.result.os.tag == .macos)
+        cli_module.addCSourceFile(.{ .file = b.path("src/cli/adaptive_macos.c") });
     const engine = if (okevm_enabled)
         try b.dependencyLazy(if (local_okevm) "local_okevm" else "okevm", .{ .target = target, .optimize = optimize })
     else

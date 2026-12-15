@@ -65,7 +65,7 @@ def main():
         (config / 'config.toml').unlink()
         request = json.dumps({
             'language': 'Solidity',
-            'sources': {'C.sol': {'content': '// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.39; contract C {}'}},
+            'sources': {'C.sol': {'content': '// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.39; contract C {} contract D {} contract E {}'}},
             'settings': {'viaIR': True, 'outputSelection': {'*': {'*': ['evm.bytecode.object']}}},
         })
         selected = command('--standard-json', '--no-cache', '--solc-version', '0.8.39',
@@ -83,6 +83,10 @@ def main():
         command('--standard-json', '--base-path', str(missing), '--no-cache', input_text=request, success=False)
         assert command('standard-json', '--no-cache', '--solc-version', '0.8.39',
                        '--parallel', '--jobs', '6', '-', input_text=request) == selected
+        for args in (('--jobs', '1'), ('--adaptive',), ('--adaptive', '--jobs', '3')):
+            assert command('standard-json', '--no-cache', *args, '-', input_text=request) == selected
+        (root / 'oksolc.toml').write_text('adaptive = true\njobs = 4\n')
+        assert command(*forge_args, '--no-cache', input_text=request) == selected
 
 
 if __name__ == '__main__':

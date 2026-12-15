@@ -1503,11 +1503,12 @@ contract InvariantTest {
                '--invariant-runs', '4', '--invariant-depth', '4')
     baseline = run(compiler, project, env, *options)
     overlapping = run(compiler, project, env, *options, '--overlap')
+    adaptive = run(compiler, project, env, *options, '--adaptive', '--overlap')
     ordered_logs = run(compiler, project, env, *options, '--overlap', '--show-logs')
     expected = {'testPass()': 'passed', 'testSkip()': 'skipped', 'testResources()': 'passed',
                 'testCounterexample(uint256)': 'failed', 'invariant_count()': 'passed'}
     expect_outcomes(baseline, expected)
-    for result in (overlapping, ordered_logs):
+    for result in (overlapping, adaptive, ordered_logs):
         expect_outcomes(result, expected)
         for key in ('tests', 'summary', 'passed', 'compile_errors'):
             assert json.loads(result.stdout)[key] == json.loads(baseline.stdout)[key], result
@@ -1933,6 +1934,7 @@ contract C { function testC() external pure {} }
     defaults = re.search(r'Compile \(up to ([12]) worker', cold.stderr)
     assert defaults and f'Test 3 cases (up to {defaults[1]} worker' in cold.stderr, cold
     assert 'Compile cached' in execute('--jobs', '1').stdout
+    assert 'Compile cached' in execute('--adaptive').stdout
     serial = execute('-j', '1', '--no-cache')
     assert 'Compile (up to 1 worker)' in serial.stderr and 'Test 3 cases (up to 1 worker)' in serial.stderr, serial
     (project / 'oksolc.toml').write_text('jobs = 3\ncache = false\n')
@@ -1942,6 +1944,25 @@ contract C { function testC() external pure {} }
     (project / 'oksolc.toml').write_text('parallel = false\n')
     assert execute('--no-cache').stderr.count('up to 1 worker)') == 2
     assert execute('--jobs', '3', '--no-cache').stderr.count('up to 3 workers)') == 2
+
+    # The host can impose a tighter ceiling, including serial execution.
+    def limits(*flags):
+        report = execute('--no-cache', *flags)
+        matches = re.findall(r'up to (\d+) worker', report.stderr)
+        assert len(matches) == 2, report
+        return tuple(map(int, matches))
+
+    assert limits('--adaptive', '-j', '1') == (1, 1)
+    ceiling, tests = limits('--adaptive', '-j', '24', '--test-jobs', '2')
+    assert 1 <= ceiling <= 8 and 1 <= tests <= min(ceiling, 2)
+    assert limits('--adaptive', '--show-logs')[1] == 1
+    (project / 'oksolc.toml').write_text('adaptive = true\njobs = 12\n')
+    assert limits()[0] == ceiling
+    assert limits('--jobs', '9') == (9, 3)
+    assert limits('--parallel') == (12, 3)
+    assert limits('--adaptive', '--jobs', '2')[0] <= 2
+    (project / 'oksolc.toml').write_text('parallel = false\nadaptive = true\n')
+    assert limits() == (1, 1)
 
 
 def check_file_lines(compiler, project, env):

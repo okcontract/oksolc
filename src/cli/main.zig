@@ -29,6 +29,8 @@ const max_source_roots = 128;
 const max_project_config_bytes = 16 * 1024;
 const max_serve_header_bytes = 16 * 1024;
 const max_default_parallel_jobs = 2;
+const AdaptiveJobs = @import("adaptive_jobs.zig");
+const WorkerLimit = solidity.standard_json.AdaptiveQueue.Limit;
 const default_watch_poll_milliseconds = 250;
 const application_directory = "oksolc";
 const user_config_filename = "config.toml";
@@ -63,7 +65,8 @@ const compile_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the compile command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
-    \\--parallel                      Enable parallel compilation (default).
+    \\--parallel                      Enable fixed parallel compilation (default).
+    \\--adaptive                      Adjust jobs to available cores, memory and load (up to 8).
     \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--progress                      Display compilation progress on a terminal.
     \\--profile-optimizer <FILE>      Write request-scoped phase/pass timings as JSON.
@@ -85,7 +88,8 @@ const standard_json_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the standard-json command.
     \\-o, --output <FILE>             Write Standard JSON output to FILE instead of stdout.
-    \\--parallel                      Enable parallel compilation (default).
+    \\--parallel                      Enable fixed parallel compilation (default).
+    \\--adaptive                      Adjust jobs to available cores, memory and load (up to 8).
     \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--progress                      Display compilation progress on a terminal.
     \\--profile-optimizer <FILE>      Write request-scoped phase/pass timings as JSON.
@@ -126,7 +130,8 @@ const test_params = clap.parseParamsComptime(
     \\--invariant-runs <COUNT>         Independent invariant sequences (default: 256). Zero marks selected invariants unsupported (exit 1).
     \\--invariant-depth <COUNT>        Calls per invariant sequence (default: 500). Zero marks selected invariants unsupported (exit 1).
     \\--invariant-fail-on-revert       Fail when a handler call reverts.
-    \\--parallel                      Enable parallel compilation (default).
+    \\--parallel                      Enable fixed parallel compilation (default).
+    \\--adaptive                      Adjust jobs to available cores, memory and load (up to 8).
     \\-j, --jobs <JOBS>               Compiler and test worker limit (default: up to 2).
     \\--test-jobs <COUNT>             Override the test worker limit.
     \\--rerun <TEXT>                  Run the exact source:contract.signature case in the original project.
@@ -175,7 +180,8 @@ const browse_params = clap.parseParamsComptime(
     \\--import-output <FILE>          Browse existing output with --request, without recompiling.
     \\--database <FILE>               Snapshot database (default: <project>/.oksolc/browser.sqlite; :memory: for ephemeral).
     \\--port <PORT>                   Localhost port (default: 8080).
-    \\--parallel                      Enable parallel compilation (default).
+    \\--parallel                      Enable fixed parallel compilation (default).
+    \\--adaptive                      Adjust jobs to available cores, memory and load (up to 8).
     \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--profile-optimizer <FILE>      Write compiler profiling data.
     \\--no-cache                     Disable the persistent compiler cache.
@@ -205,7 +211,8 @@ const serve_params = clap.parseParamsComptime(
     \\--stdio                         Serve framed Standard JSON requests instead of watching sources.
     \\--source-path <PATH>            Project source directory (default: source-path in oksolc.toml, or src).
     \\--poll-ms <MILLISECONDS>        Source polling interval (default: 250).
-    \\--parallel                      Enable parallel compilation (default).
+    \\--parallel                      Enable fixed parallel compilation (default).
+    \\--adaptive                      Adjust jobs to available cores, memory and load (up to 8).
     \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--no-cache                     Do not read or write the persistent SQLite cache.
     \\--allow-paths <PATHS>           Additional allowed roots; not searched (comma-separated).
@@ -229,7 +236,8 @@ const watch_params = clap.parseParamsComptime(
     \\--solc-version <SOLC>          Target Solidity 0.8.36, 0.8.37, 0.8.38, or 0.8.39.
     \\-h, --help                      Display help for the watch command.
     \\-o, --output <FILE>             Replace FILE with the latest Standard JSON output.
-    \\--parallel                      Enable parallel compilation (default).
+    \\--parallel                      Enable fixed parallel compilation (default).
+    \\--adaptive                      Adjust jobs to available cores, memory and load (up to 8).
     \\-j, --jobs <JOBS>               Total compiler jobs including the caller (default: up to 2).
     \\--poll-ms <MILLISECONDS>        Poll interval (default: 250).
     \\--once                          Compile once and exit (useful for automation).
@@ -428,8 +436,7 @@ fn foundryStandardJsonCommand(
     var parallel_options = try resolveParallelOptions(
         init,
         .{ .base_path = base_path },
-        false,
-        null,
+        .{},
         no_cache,
     );
     defer parallel_options.deinit();
@@ -440,11 +447,7 @@ fn foundryStandardJsonCommand(
         null,
         null,
         false,
-        parallel_options.enabled,
-        parallel_options.jobs,
-        parallel_options.project_root,
-        parallel_options.security_root,
-        parallel_options.cache,
+        &parallel_options,
         .{
             .base_path = base_path orelse ".",
             .include_paths = include_paths,
@@ -484,8 +487,7 @@ fn compileCommand(
     var parallel_options = try resolveParallelOptions(
         init,
         .{},
-        result.args.parallel != 0,
-        result.args.jobs,
+        JobOptions.from(result.args),
         global_no_cache or result.args.@"no-cache" != 0,
     );
     defer parallel_options.deinit();
@@ -503,11 +505,7 @@ fn compileCommand(
         result.args.output,
         result.args.@"profile-optimizer",
         result.args.progress != 0,
-        parallel_options.enabled,
-        parallel_options.jobs,
-        parallel_options.project_root,
-        parallel_options.security_root,
-        parallel_options.cache,
+        &parallel_options,
         .{ .base_path = parallel_options.project_root },
     );
 }
@@ -540,8 +538,7 @@ fn standardJsonCommand(
     var parallel_options = try resolveParallelOptions(
         init,
         .{ .base_path = result.args.@"base-path" },
-        result.args.parallel != 0,
-        result.args.jobs,
+        JobOptions.from(result.args),
         global_no_cache or result.args.@"no-cache" != 0,
     );
     defer parallel_options.deinit();
@@ -554,11 +551,7 @@ fn standardJsonCommand(
         result.args.output,
         result.args.@"profile-optimizer",
         result.args.progress != 0,
-        parallel_options.enabled,
-        parallel_options.jobs,
-        parallel_options.project_root,
-        parallel_options.security_root,
-        parallel_options.cache,
+        &parallel_options,
         .{
             .base_path = result.args.@"base-path" orelse ".",
             .include_paths = result.args.@"include-path",
@@ -648,13 +641,13 @@ fn nativeTestCommand(
     var project = try resolveParallelOptions(
         init,
         .{ .base_path = args.@"base-path", .additional_config = test_config.config_filename },
-        args.parallel != 0,
-        args.jobs,
+        JobOptions.from(args),
         global_no_cache or args.@"no-cache" != 0,
     );
     defer project.deinit();
     const compile_jobs = project.jobs orelse 1;
-    const test_jobs: usize = if (args.@"test-jobs") |count| count else compile_jobs;
+    const requested_tests: usize = args.@"test-jobs" orelse compile_jobs;
+    const test_jobs = if (project.adaptive) |a| @min(requested_tests, a.ceiling) else requested_tests;
     if (test_jobs == 0) return error.InvalidJobCount;
     var discovery = std.heap.ArenaAllocator.init(init.gpa);
     defer discovery.deinit();
@@ -740,6 +733,7 @@ fn nativeTestCommand(
         .show_logs = args.@"show-logs" != 0,
         .profile_invariants = args.@"profile-invariants" != 0,
         .test_jobs = test_jobs,
+        .worker_limit = project.workerLimit(test_jobs, 0),
         .fuzz = .{
             .runs = args.@"fuzz-runs" orelse foundry.fuzz_runs orelse 256,
             .max_rejects = args.@"fuzz-max-rejects" orelse 4096,
@@ -855,11 +849,14 @@ fn nativeTestCommand(
     var overlap: runner.Overlap = .{ .init = init, .options = run_options, .arena = .init(init.gpa) };
     defer overlap.deinit();
     const budget = @max(compile_jobs, test_jobs);
-    const artifact_sink = if (args.overlap != 0 and !run_options.show_logs and budget > 1) overlap.start() else null;
+    const start_limit = if (project.workerLimit(budget, 0)) |limit| limit.jobs(1) else budget;
+    const artifact_sink = if (args.overlap != 0 and !run_options.show_logs and start_limit > 1) overlap.start() else null;
     if (artifact_sink != null) {
         run_options.overlap = &overlap;
         progress.compile_limit = @min(compile_jobs, budget - 1);
         if (compile_options.parallel) compile_options.jobs = progress.compile_limit;
+    }
+    if (artifact_sink != null or project.adaptive != null) {
         // On-demand artifact compilation runs in the requesting test's slot.
         resources.options.parallel = false;
         resources.options.jobs = null;
@@ -874,6 +871,7 @@ fn nativeTestCommand(
         .input = input,
         .solc_version = solc_version,
         .progress = progress.reporter(),
+        .worker_limit = project.workerLimit(progress.compile_limit, @intFromBool(artifact_sink != null)),
         .native_test_selection = .{
             .match_contract = run_options.match_contract,
             .match_test = run_options.match_test,
@@ -1036,8 +1034,7 @@ fn browseCommand(init: std.process.Init, iterator: *std.process.Args.Iterator, g
         var resolved: ?ParallelOptions = if (compiling) try resolveParallelOptions(
             init,
             .{ .base_path = result.args.@"base-path" },
-            result.args.parallel != 0,
-            result.args.jobs,
+            JobOptions.from(result.args),
             global_no_cache or result.args.@"no-cache" != 0,
         ) else null;
         defer if (resolved) |*options| options.deinit();
@@ -1083,6 +1080,7 @@ fn browseCommand(init: std.process.Init, iterator: *std.process.Args.Iterator, g
                 .input = request,
                 .solc_version = solc_version,
                 .io = compiler_io,
+                .worker_limit = options.workerLimit(jobs, 0),
                 .source_loader = capture.interface(),
             });
             defer output.deinit();
@@ -1146,8 +1144,7 @@ fn serveCommand(
     var options = try resolveParallelOptions(
         init,
         .{ .base_path = result.args.@"base-path" },
-        result.args.parallel != 0,
-        result.args.jobs,
+        JobOptions.from(result.args),
         global_no_cache or result.args.@"no-cache" != 0,
     );
     defer options.deinit();
@@ -1210,6 +1207,7 @@ fn serveCommand(
             .solc_version = solc_version,
             .io = init.io,
             .compiler_io = compiler_io,
+            .worker_limit = options.workerLimit(jobs, 0),
             .compiler = session.compiler(),
             .deferred_session = if (defer_session) .{ .owner = &session, .process_init = init, .security_root = options.security_root, .cache_policy = options.cache } else null,
             .loader = &loader,
@@ -1261,6 +1259,7 @@ fn serveCommand(
             .input = input,
             .solc_version = solc_version,
             .io = compiler_io,
+            .worker_limit = options.workerLimit(jobs, 0),
             .source_loader = if (loader_state) |*loader|
                 loader.interface()
             else
@@ -1280,6 +1279,7 @@ const SourceService = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     compiler_io: ?std.Io,
+    worker_limit: ?WorkerLimit = null,
     compiler: solidity.standard_json.Compiler,
     solc_version: SolcVersion = SolcVersion.default,
     /// Created by this worker only after workspace publication and a snapshot
@@ -1415,6 +1415,7 @@ const SourceService = struct {
                 .solc_version = self.solc_version,
                 .progress = if (self.live) |live| live.reporter() else null,
                 .io = self.compiler_io,
+                .worker_limit = self.worker_limit,
                 .source_loader = capture.interface(),
             });
             self.pending = .{
@@ -1648,8 +1649,7 @@ fn watchCommand(
     var options = try resolveParallelOptions(
         init,
         .{ .base_path = result.args.@"base-path" },
-        result.args.parallel != 0,
-        result.args.jobs,
+        JobOptions.from(result.args),
         global_no_cache or result.args.@"no-cache" != 0,
     );
     defer options.deinit();
@@ -1710,6 +1710,7 @@ fn watchCommand(
                         .input = bytes,
                         .solc_version = solc_version,
                         .io = compiler_io,
+                        .worker_limit = options.workerLimit(jobs, 0),
                         .source_loader = loader_state.interface(),
                     });
                     defer output.deinit();
@@ -2043,6 +2044,7 @@ const ProjectConfig = struct {
     /// Owned by the allocator supplied to parseProjectConfig/mergeProjectConfig.
     source_path: ?[]const u8 = null,
     parallel: ?bool = null,
+    adaptive: ?bool = null,
     jobs: ?usize = null,
     cache: ?bool = null,
     cache_max_bytes: ?u64 = null,
@@ -2061,6 +2063,22 @@ const CachePolicy = struct {
     busy_timeout_ms: u32,
 };
 
+const JobOptions = struct {
+    parallel: bool = false,
+    adaptive: bool = false,
+    jobs: ?usize = null,
+
+    fn from(args: anytype) JobOptions {
+        return .{ .parallel = args.parallel != 0, .adaptive = args.adaptive != 0, .jobs = args.jobs };
+    }
+
+    fn useAdaptive(self: JobOptions, config: ProjectConfig) bool {
+        if (self.adaptive) return true;
+        if (self.parallel or self.jobs != null or config.parallel == false) return false;
+        return config.adaptive == true;
+    }
+};
+
 const ParallelOptions = struct {
     allocator: std.mem.Allocator,
     project_root: []u8,
@@ -2069,6 +2087,13 @@ const ParallelOptions = struct {
     jobs: ?usize,
     cache: CachePolicy,
     source_path: []const u8,
+    adaptive: ?AdaptiveJobs,
+
+    fn workerLimit(self: *ParallelOptions, jobs: usize, reserved: usize) ?WorkerLimit {
+        if (jobs <= 1) return null;
+        const controller = if (self.adaptive) |*a| a else return null;
+        return .{ .context = controller, .read = AdaptiveJobs.read, .ceiling = jobs, .reserved = reserved };
+    }
 
     fn deinit(self: *ParallelOptions) void {
         self.allocator.free(self.project_root);
@@ -2081,8 +2106,7 @@ const ParallelOptions = struct {
 fn resolveParallelOptions(
     init: std.process.Init,
     project: ProjectRootOptions,
-    cli_parallel: bool,
-    cli_jobs: ?usize,
+    cli: JobOptions,
     cli_no_cache: bool,
 ) !ParallelOptions {
     const project_root = try projectRootAlloc(init, project);
@@ -2091,7 +2115,12 @@ fn resolveParallelOptions(
     errdefer init.gpa.free(security_root);
     const config = try loadProjectConfig(init, project_root, security_root);
     defer config.deinit(init.gpa);
-    const jobs = try resolveJobs(config, cli_parallel, cli_jobs);
+    const adaptive = if (cli.useAdaptive(config)) AdaptiveJobs.init(init.io) else null;
+    const jobs = if (adaptive) |a|
+        @min(cli.jobs orelse config.jobs orelse a.ceiling, a.ceiling)
+    else
+        try resolveJobs(config, cli.parallel, cli.jobs);
+    if (jobs == 0) return error.InvalidJobCount;
     const default_store_options: solidity.incremental.SqliteStoreOptions = .{};
     const cache_requested = persistentCacheEnabled(config, cli_no_cache);
     const authentication_key = if (cache_requested)
@@ -2108,6 +2137,7 @@ fn resolveParallelOptions(
         .project_root = project_root,
         .security_root = security_root,
         .enabled = jobs > 1,
+        .adaptive = adaptive,
         .jobs = if (jobs > 1) jobs else null,
         .source_path = source_path,
         .cache = .{
@@ -2211,6 +2241,7 @@ fn mergeProjectConfig(
     var result: ProjectConfig = .{
         .source_path = if (overrides.source_path orelse defaults.source_path) |path| try allocator.dupe(u8, path) else null,
         .parallel = overrides.parallel orelse defaults.parallel,
+        .adaptive = overrides.adaptive orelse defaults.adaptive,
         .jobs = overrides.jobs orelse defaults.jobs,
         .cache = overrides.cache orelse defaults.cache,
         .cache_max_bytes = overrides.cache_max_bytes orelse defaults.cache_max_bytes,
@@ -2247,6 +2278,8 @@ fn parseProjectConfig(
         } else if (std.mem.eql(u8, key, "parallel")) {
             config.parallel = tomlBoolean(value) orelse
                 return error.InvalidProjectConfig;
+        } else if (std.mem.eql(u8, key, "adaptive")) {
+            config.adaptive = tomlBoolean(value) orelse return error.InvalidProjectConfig;
         } else if (std.mem.eql(u8, key, "jobs")) {
             config.jobs = tomlUnsigned(usize, value) orelse
                 return error.InvalidProjectConfig;
@@ -2492,11 +2525,7 @@ fn compileAndWrite(
     output_path: ?[]const u8,
     profile_path: ?[]const u8,
     show_progress: bool,
-    parallel: bool,
-    requested_jobs: ?usize,
-    project_root: []const u8,
-    security_root: []const u8,
-    cache_policy: CachePolicy,
+    options: *ParallelOptions,
     source_paths: SourcePathConfiguration,
 ) !void {
     try validateProfileOutput(profile_path, output_path);
@@ -2510,12 +2539,13 @@ fn compileAndWrite(
         .input = input,
         .solc_version = solc_version,
         .progress = progress.reporter(),
+        .worker_limit = options.workerLimit(options.jobs orelse 1, 0),
     }, .{
-        .parallel = parallel,
-        .jobs = requested_jobs,
-        .project_root = project_root,
-        .security_root = security_root,
-        .cache = cache_policy,
+        .parallel = options.enabled,
+        .jobs = options.jobs,
+        .project_root = options.project_root,
+        .security_root = options.security_root,
+        .cache = options.cache,
     }, &loader_state, if (profile_path != null) &profiler else null);
     defer output.deinit();
     if (output_path == null or std.mem.eql(u8, output_path.?, "-"))
@@ -3495,11 +3525,11 @@ fn writeMainHelp(io: std.Io) !void {
         \\usage:
         \\  oksolc --standard-json [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--no-cache]
         \\  oksolc browse [--request FILE | SOURCE...] [--import-output FILE] [--database FILE] [--port 8080]
-        \\  oksolc compile [-o FILE] [--parallel] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
-        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
+        \\  oksolc compile [-o FILE] [--parallel | --adaptive] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...
+        \\  oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel | --adaptive] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] [INPUT]
     ++ (if (native_tests_enabled) "\n  oksolc test [OPTIONS] [SOURCE...]" else "") ++ "\n" ++
-        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache]
-        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
+        \\  oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel | --adaptive] [-j JOBS] [--no-cache]
+        \\  oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... [--allow-paths PATHS] [--parallel | --adaptive] [-j JOBS] [--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT
         \\  oksolc cache stats
         \\  oksolc cache prune [--max-bytes SIZE] [--max-entries ENTRIES]
         \\  oksolc install [--base-path PATH] [--jobs JOBS]
@@ -3517,7 +3547,7 @@ fn writeMainHelp(io: std.Io) !void {
 fn writeCompileHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
-        "usage: oksolc compile [-o FILE] [--parallel] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
+        "usage: oksolc compile [-o FILE] [--parallel | --adaptive] [-j JOBS] [--no-cache] [--progress] [--profile-optimizer FILE] <SOURCE>...\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &compile_params, .{});
 }
@@ -3526,7 +3556,7 @@ fn writeStandardJsonHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc standard-json [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache] [--progress] " ++
+            "[--allow-paths PATHS] [--parallel | --adaptive] [-j JOBS] [--no-cache] [--progress] " ++
             "[--profile-optimizer FILE] [INPUT]\n\n",
     );
     try clap.helpToFile(io, .stdout(), clap.Help, &standard_json_params, .{});
@@ -3536,7 +3566,7 @@ fn writeServeHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc serve [--browse | --stdio] [--source-path PATH] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel] [-j JOBS] [--no-cache]\n\n" ++
+            "[--allow-paths PATHS] [--parallel | --adaptive] [-j JOBS] [--no-cache]\n\n" ++
             "Watch source-path in oksolc.toml (default: src), compiling roots and used imports.\n" ++
             "Emit Standard JSON per line. Use --browse for a private link to live snapshots on 127.0.0.1 (default port 8080).\n" ++
             "--stdio selects Content-Length framed requests instead.\n\n",
@@ -3549,7 +3579,7 @@ fn writeWatchHelp(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(
         io,
         "usage: oksolc watch [-o FILE] [--base-path PATH] [--include-path PATH]... " ++
-            "[--allow-paths PATHS] [--parallel] [-j JOBS] " ++
+            "[--allow-paths PATHS] [--parallel | --adaptive] [-j JOBS] " ++
             "[--no-cache] [--poll-ms MILLISECONDS] [--once] INPUT\n\n" ++
             "Watch a Standard JSON file. Without -o, each compact response is written to stdout.\n\n",
     );
@@ -3997,10 +4027,23 @@ test "default parallel job policy is bounded and nonzero" {
     try std.testing.expectError(error.InvalidJobCount, resolveJobs(.{}, false, 0));
 }
 
+test "adaptive scheduling is opt-in and fixed CLI choices override configured adaptation" {
+    const config: ProjectConfig = .{ .adaptive = true };
+    const defaults: JobOptions = .{};
+    try std.testing.expect(!defaults.useAdaptive(.{}));
+    try std.testing.expect(defaults.useAdaptive(config));
+    try std.testing.expect(!defaults.useAdaptive(.{ .parallel = false, .adaptive = true }));
+    try std.testing.expect(!(JobOptions{ .jobs = 3 }).useAdaptive(config));
+    try std.testing.expect(!(JobOptions{ .parallel = true }).useAdaptive(config));
+    try std.testing.expect((JobOptions{ .adaptive = true, .jobs = 4 }).useAdaptive(.{ .parallel = false }));
+    try std.testing.expectError(error.InvalidProjectConfig, parseProjectConfig(std.testing.allocator, "adaptive = 2\n"));
+}
+
 test "project config accepts parallel and cache policy" {
     const config = try parseProjectConfig(
         std.testing.allocator,
         "parallel = true\n" ++
+            "adaptive = true\n" ++
             "jobs = 2\n" ++
             "cache = false\n" ++
             "cache-max-bytes = \"2GiB\"\n" ++
@@ -4009,6 +4052,7 @@ test "project config accepts parallel and cache policy" {
     );
     defer config.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?bool, true), config.parallel);
+    try std.testing.expectEqual(@as(?bool, true), config.adaptive);
     try std.testing.expectEqual(@as(?usize, 2), config.jobs);
     try std.testing.expectEqual(@as(?bool, false), config.cache);
     try std.testing.expectEqual(@as(?u64, 2 * 1024 * 1024 * 1024), config.cache_max_bytes);
@@ -4595,6 +4639,7 @@ test "live publication retries retain output and invalidate changed request or i
 }
 
 test {
+    _ = AdaptiveJobs;
     _ = CompileInput;
     _ = @import("install.zig");
     _ = @import("native_test_cache.zig");

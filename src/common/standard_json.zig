@@ -178,6 +178,8 @@ pub const NativeTestSelection = struct {
     }
 };
 
+pub const AdaptiveQueue = @import("adaptive_queue.zig");
+
 pub const Request = struct {
     /// Borrowed UTF-8 Standard Input JSON bytes. A terminator is not required.
     input: []const u8,
@@ -185,6 +187,8 @@ pub const Request = struct {
     /// Caller-selected I/O backend. When absent, compilation retains
     /// the deterministic sequential implementation.
     io: ?std.Io = null,
+    /// Optional admission policy for parallel code generation. Does not affect cache keys.
+    worker_limit: ?AdaptiveQueue.Limit = null,
     source_loader: ?SourceLoader = null,
     progress: ?ProgressReporter = null,
     native_test_selection: ?NativeTestSelection = null,

@@ -239,7 +239,21 @@ higher limit for large projects.
 
 ```sh
 oksolc compile --jobs 4 Contract.sol Library.sol
+oksolc compile --adaptive Contract.sol Library.sol
 ```
+
+Use `--adaptive` on `compile`, `standard-json`, `test`, `serve`, `watch` or
+`browse` to adjust concurrency as work becomes available. It starts with
+up to two jobs and adds at most one every 100 ms while the current jobs
+are busy. It checks available memory, peak process memory and system load
+between contracts and test suites. Under pressure it lets running jobs
+finish and admits fewer new ones. A single job can still exceed
+available memory.
+
+Adaptive mode uses at most eight jobs and respects the physical core count
+on macOS and Linux. On Linux it also checks CPU affinity and cgroup v2 CPU
+and memory limits. Missing host measurements restrict the scheduler to
+at most two jobs. Use `--adaptive --jobs 4` to set a lower ceiling.
 
 Add `--progress` for terminal progress, or `--profile-optimizer FILE` to save
 compiler timings as JSON. Run `oksolc --help` or `oksolc <command> --help` for
@@ -268,11 +282,17 @@ Then run `forge build` as usual. Run `forge clean` first if you need to rebuild
 artifacts produced by a previous compiler.
 
 To change the default job limit for the project, add an `oksolc.toml`
-alongside `foundry.toml`. Set `parallel = false` to run serially.
+alongside `foundry.toml`. Set `parallel = false` to run serially. This
+example enables adaptive scheduling up to four jobs, including when Forge
+invokes `oksolc --standard-json`.
 
 ```toml
+adaptive = true
 jobs = 4
 ```
+
+Omit `adaptive` for a fixed limit. An explicit `--jobs N` or `--parallel`
+selects fixed scheduling for that run unless you also pass `--adaptive`.
 
 ## Run Solidity tests
 
@@ -386,7 +406,9 @@ settings.
 Use `--jobs N` to set both limits, or `--test-jobs N` to override only the
 test worker count. The phases run in sequence unless you pass `--overlap`,
 which reserves a worker for early tests within the larger of the two
-limits. `--show-logs` runs tests serially.
+limits. `--show-logs` runs tests serially. In `--adaptive` mode both phases
+share the same scheduling policy and `--test-jobs` sets the test ceiling.
+If only one job is available at startup, the phases run in sequence.
 
 Use `/// forge-config: default.fuzz.runs = 32` on a contract or test to
 override its fuzz count. The runner resolves `invariant.runs` and

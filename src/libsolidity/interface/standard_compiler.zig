@@ -300,6 +300,7 @@ pub fn compileSolidityStandardJsonAlloc(
     profiler: ?*Profiler,
     progress: ?StandardJson.ProgressReporter,
     io: ?std.Io,
+    worker_limit: ?StandardJson.AdaptiveQueue.Limit,
     shared_object_optimizer: ?*ObjectOptimizer,
     shared_backend_cache: ?*BackendArtifactCache,
     revision: *FrontendRevisionState.Revision,
@@ -739,6 +740,7 @@ pub fn compileSolidityStandardJsonAlloc(
                 profiler,
                 progress,
                 io,
+                worker_limit,
                 &parallel_artifact_arenas,
                 compilation_allocator,
                 object_optimizer,
@@ -909,6 +911,7 @@ fn analyzeSolidityFrontend(
     profiler: ?*Profiler,
     progress: ?StandardJson.ProgressReporter,
     io: ?std.Io,
+    worker_limit: ?StandardJson.AdaptiveQueue.Limit,
     parallel_artifact_arenas: *std.ArrayList(*std.heap.ArenaAllocator),
     parallel_allocator: std.mem.Allocator,
     object_optimizer: *ObjectOptimizer,
@@ -1507,6 +1510,7 @@ fn analyzeSolidityFrontend(
             profiler,
             progress,
             io,
+            worker_limit,
             parallel_artifact_arenas,
             parallel_allocator,
             object_optimizer,
@@ -2110,6 +2114,7 @@ fn appendSolidityViaIRArtifacts(
     profiler: ?*Profiler,
     progress: ?StandardJson.ProgressReporter,
     io: ?std.Io,
+    worker_limit: ?StandardJson.AdaptiveQueue.Limit,
     parallel_artifact_arenas: *std.ArrayList(*std.heap.ArenaAllocator),
     parallel_allocator: std.mem.Allocator,
     object_optimizer: *ObjectOptimizer,
@@ -2236,6 +2241,7 @@ fn appendSolidityViaIRArtifacts(
             &contract_sources,
             &other_yul_objects,
             parallel_io,
+            worker_limit,
             parallel_artifact_arenas,
             parallel_allocator,
             profiler,
@@ -3203,6 +3209,7 @@ fn runParallelViaIRJob(job: *ParallelViaIRJob, background: bool) void {
 const PreparedBackendJobs = struct {
     jobs: []ParallelViaIRJob,
     producer_thread: std.Thread.Id,
+    adaptive: ?StandardJson.AdaptiveQueue = null,
     ready: std.atomic.Value(usize) = .init(0),
     next: std.atomic.Value(usize) = .init(0),
 
@@ -3227,7 +3234,11 @@ const PreparedBackendJobs = struct {
 
     fn run(self: *PreparedBackendJobs) void {
         const background = std.Thread.getCurrentId() != self.producer_thread;
-        while (self.claim()) |job| {
+        while (true) {
+            const job = if (self.adaptive) |*queue|
+                &self.jobs[queue.claim(background, runWorker, .{self}) orelse return]
+            else
+                self.claim() orelse return;
             if (job.ir != null) runParallelViaIRJob(job, background);
         }
     }
@@ -3274,6 +3285,7 @@ fn appendSolidityViaIRArtifactsParallel(
     contract_sources: *const ContractSourceMap,
     other_yul_objects: *SolidityIRGenerator.OtherYulObjects,
     io: std.Io,
+    worker_limit: ?StandardJson.AdaptiveQueue.Limit,
     artifact_arenas: *std.ArrayList(*std.heap.ArenaAllocator),
     parallel_allocator: std.mem.Allocator,
     profiler: ?*Profiler,
@@ -3320,6 +3332,7 @@ fn appendSolidityViaIRArtifactsParallel(
     };
     var group: ParallelGroup = .init(io);
     defer group.deinit();
+    if (worker_limit) |limit| prepared.adaptive = .{ .io = io, .group = &group.group, .limit = limit };
     var parallel_progress: ParallelProgress = .{
         .reporter = progress,
         .total_items = contract_count,
@@ -3534,14 +3547,22 @@ fn appendSolidityViaIRArtifactsParallel(
                 job.ir = ir;
                 jobs.appendAssumeCapacity(job);
                 owns_artifact_arena = false;
-                prepared.ready.store(jobs.items.len, .release);
-                group.async(PreparedBackendJobs.runWorker, .{&prepared});
+                if (prepared.adaptive) |*queue| {
+                    queue.publish(jobs.items.len, PreparedBackendJobs.runWorker, .{&prepared});
+                } else {
+                    prepared.ready.store(jobs.items.len, .release);
+                    group.async(PreparedBackendJobs.runWorker, .{&prepared});
+                }
             }
         }
     }
 
-    prepared.ready.store(jobs.items.len, .release);
-    group.async(PreparedBackendJobs.run, .{&prepared});
+    if (prepared.adaptive) |*queue| {
+        queue.publish(jobs.items.len, PreparedBackendJobs.runWorker, .{&prepared});
+    } else {
+        prepared.ready.store(jobs.items.len, .release);
+        group.async(PreparedBackendJobs.run, .{&prepared});
+    }
     prepared.run();
     parallel_progress.worker("", false);
     try group.await();

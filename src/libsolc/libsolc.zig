@@ -488,6 +488,7 @@ pub const Dispatcher = struct {
                 self.optimizer_profiler,
                 request.progress,
                 request.io,
+                request.worker_limit,
                 object_optimizer,
                 backend_cache,
                 &revision,

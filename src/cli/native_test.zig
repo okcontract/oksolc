@@ -69,6 +69,7 @@ pub const Options = struct {
     show_logs: bool = false,
     profile_invariants: bool = false,
     test_jobs: usize = 1,
+    worker_limit: ?solidity.standard_json.AdaptiveQueue.Limit = null,
     services: ?*resources.Services = null,
     fuzz: FuzzOptions = .{},
     invariant: invariant.Options = .{},
@@ -838,16 +839,24 @@ const SuiteQueue = struct {
     options: Options,
     catalog: artifacts.Catalog,
     order: []*SuiteTask,
+    adaptive: ?solidity.standard_json.AdaptiveQueue = null,
     next: std.atomic.Value(usize) = .init(0),
 
-    fn work(self: *SuiteQueue, shared_slot: ?*std.Io.Semaphore) void {
+    fn runWorker(self: *SuiteQueue) void {
+        self.work(null, true);
+    }
+
+    fn work(self: *SuiteQueue, shared_slot: ?*std.Io.Semaphore, background: bool) void {
         var worker: TestWorker = undefined;
         worker.init(self.init, self.options, null);
         defer worker.deinit();
         while (true) {
             if (shared_slot) |slot| slot.waitUncancelable(self.init.io);
             defer if (shared_slot) |slot| slot.post(self.init.io);
-            const index = self.next.fetchAdd(1, .monotonic);
+            const index = if (self.adaptive) |*queue|
+                queue.claim(background, runWorker, .{self}) orelse return
+            else
+                self.next.fetchAdd(1, .monotonic);
             if (index >= self.order.len) return;
             const task = self.order[index];
             if (self.options.progress) |progress| progress.workerStart();
@@ -1091,18 +1100,26 @@ fn runSuites(
         .catalog = catalog,
         .order = order[0..count],
     };
-    // One normal worker shares the early slot if using every configured lane.
-    const shared_slot = if (early != 0 and workers == options.test_jobs) &options.overlap.?.slot else null;
+    // In adaptive mode the live budget may shrink below the configured
+    // ceiling. The caller shares its slot with any remaining early work.
+    const share = workers == options.test_jobs or options.worker_limit != null;
+    const shared_slot = if (early != 0 and share) &options.overlap.?.slot else null;
     if (workers > 1) {
         var backend = std.Io.Threaded.init(std.heap.smp_allocator, .{ .async_limit = .limited(workers - 1) });
         defer backend.deinit();
         const io = backend.io();
         var group: std.Io.Group = .init;
         defer group.cancel(io);
-        for (1..workers) |_| group.async(io, SuiteQueue.work, .{ &queue, null });
-        queue.work(shared_slot);
+        if (options.worker_limit) |limit| {
+            queue.adaptive = .{ .io = io, .group = &group, .limit = limit };
+            queue.adaptive.?.limit.ceiling = @min(limit.ceiling, workers);
+            queue.adaptive.?.publish(count, SuiteQueue.runWorker, .{&queue});
+        } else {
+            for (1..workers) |_| group.async(io, SuiteQueue.runWorker, .{&queue});
+        }
+        queue.work(shared_slot, false);
         try group.await(io);
-    } else if (workers != 0) queue.work(shared_slot);
+    } else if (workers != 0) queue.work(shared_slot, false);
     if (options.overlap) |overlap| {
         try overlap.join();
         if (overlap.execution_error) |err| return err;
